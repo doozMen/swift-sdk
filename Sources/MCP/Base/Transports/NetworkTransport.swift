@@ -3,6 +3,7 @@ import Logging
 
 #if canImport(Network)
     import Network
+    import struct os.OSAllocatedUnfairLock
 
     /// Protocol that abstracts the Network.NWConnection functionality needed for NetworkTransport
     @preconcurrency protocol NetworkConnectionProtocol {
@@ -447,7 +448,10 @@ import Logging
         private func sendHeartbeat() async throws {
             guard isConnected && !isStopping else { return }
 
-            // Try to send the heartbeat (without the newline delimiter used for normal messages)
+            // Defensive guard: NWConnection fires contentProcessed exactly once,
+            // but the lock prevents double-resume if that contract ever changes.
+            let heartbeatResumed = OSAllocatedUnfairLock(initialState: false)
+
             try await withCheckedThrowingContinuation {
                 [weak self] (continuation: CheckedContinuation<Void, Swift.Error>) in
                 guard let self = self else {
@@ -459,13 +463,11 @@ import Logging
                     content: Heartbeat().data,
                     contentContext: .defaultMessage,
                     isComplete: true,
-                    completion: .contentProcessed { [weak self, continuation] error in
-                        guard let self = self else {
-                            continuation.resume(
-                                throwing: MCPError.internalError(
-                                    "Transport deallocated during heartbeat"))
-                            return
+                    completion: .contentProcessed { [weak self] error in
+                        let alreadyResumed = heartbeatResumed.withLock { val in
+                            let was = val; val = true; return was
                         }
+                        guard !alreadyResumed else { return }
 
                         if let error = error {
                             continuation.resume(throwing: error)
@@ -518,6 +520,10 @@ import Logging
             var messageWithNewline = message
             messageWithNewline.append(UInt8(ascii: "\n"))
 
+            // Defensive guard: NWConnection fires contentProcessed exactly once,
+            // but the lock prevents double-resume if that contract ever changes.
+            let sendResumed = OSAllocatedUnfairLock(initialState: false)
+
             try await withCheckedThrowingContinuation {
                 [weak self] (continuation: CheckedContinuation<Void, Swift.Error>) in
                 guard let self = self else {
@@ -530,108 +536,33 @@ import Logging
                     contentContext: .defaultMessage,
                     isComplete: true,
                     completion: .contentProcessed { [weak self] error in
-                        guard let self = self else { return }
+                        let alreadyResumed = sendResumed.withLock { val in
+                            let was = val; val = true; return was
+                        }
+                        guard !alreadyResumed else { return }
 
                         if let error = error {
-                            self.logger.error("Send error: \(error)")
+                            self?.logger.error("Send error: \(error)")
 
-                            // Schedule reconnection check on a separate task
-                            Task { [weak self] in
-                                guard let self = self else { return }
-                                let isStopping = await self.isStopping
-                                if !isStopping && self.reconnectionConfig.enabled {
-                                    let isConnected = await self.isConnected
-                                    if isConnected && error.isConnectionLost {
-                                        self.logger.warning(
-                                            "Connection appears broken, will attempt to reconnect..."
-                                        )
-                                        await self.setIsConnected(false)
-                                        try? await Task.sleep(for: .milliseconds(500))
-
-                                        let currentIsStopping = await self.isStopping
-                                        if !currentIsStopping {
-                                            self.connection.cancel()
-                                            try? await self.connect()
-                        Task { @MainActor in
-                            if !sendContinuationResumed {
-                                sendContinuationResumed = true
-                                if let error = error {
-                                    self.logger.error("Send error: \(error)")
-
-                                    // Check if we should attempt to reconnect on send failure
-                                    let isStopping = await self.isStopping  // Await actor-isolated property
+                            // Schedule reconnection check
+                            if let self = self {
+                                Task { [weak self] in
+                                    guard let self = self else { return }
+                                    let isStopping = await self.isStopping
                                     if !isStopping && self.reconnectionConfig.enabled {
                                         let isConnected = await self.isConnected
-                                        if isConnected {
-                                            if error.isConnectionLost {
-                                                self.logger.warning(
-                                                    "Connection appears broken, will attempt to reconnect..."
-                                                )
+                                        if isConnected && error.isConnectionLost {
+                                            self.logger.warning(
+                                                "Connection appears broken, will attempt to reconnect..."
+                                            )
+                                            await self.setIsConnected(false)
+                                            try? await Task.sleep(for: .milliseconds(500))
 
-                                                // Schedule connection restart
-                                                Task { [weak self] in  // Operate on self's executor
-                                                    guard let self = self else { return }
-
-                                                    await self.setIsConnected(false)
-
-                                                    try? await Task.sleep(for: .milliseconds(500))
-
-                                                    let currentIsStopping = await self.isStopping
-                                                    if !currentIsStopping {
-                                                        // Cancel the connection, then attempt to reconnect fully.
-                                                        self.connection.cancel()
-                                                        try? await self.connect()
-                                                    }
-                                                }
+                                            let currentIsStopping = await self.isStopping
+                                            if !currentIsStopping {
+                                                self.connection.cancel()
+                                                try? await self.connect()
                                             }
-                        if let error = error {
-                            self.logger.error("Send error: \(error)")
-
-                            // Schedule reconnection check on a separate task
-                            Task { [weak self] in
-                                guard let self = self else { return }
-                                let isStopping = await self.isStopping
-                                if !isStopping && self.reconnectionConfig.enabled {
-                                    let isConnected = await self.isConnected
-                                    if isConnected && error.isConnectionLost {
-                                        self.logger.warning(
-                                            "Connection appears broken, will attempt to reconnect..."
-                                        )
-                                        await self.setIsConnected(false)
-                                        try? await Task.sleep(for: .milliseconds(500))
-
-                                        let currentIsStopping = await self.isStopping
-                                        if !currentIsStopping {
-                                            self.connection.cancel()
-                                            try? await self.connect()
-                    completion: .contentProcessed { [weak self, continuation] error in
-                        guard let self = self else {
-                            continuation.resume(
-                                throwing: MCPError.internalError(
-                                    "Transport deallocated during send"))
-                            return
-                        }
-
-                        if let error = error {
-                            self.logger.error("Send error: \(error)")
-
-                            // Schedule reconnection check on a separate task
-                            Task { [weak self] in
-                                guard let self = self else { return }
-                                let isStopping = await self.isStopping
-                                if !isStopping && self.reconnectionConfig.enabled {
-                                    let isConnected = await self.isConnected
-                                    if isConnected && error.isConnectionLost {
-                                        self.logger.warning(
-                                            "Connection appears broken, will attempt to reconnect..."
-                                        )
-                                        await self.setIsConnected(false)
-                                        try? await Task.sleep(for: .milliseconds(500))
-
-                                        let currentIsStopping = await self.isStopping
-                                        if !currentIsStopping {
-                                            self.connection.cancel()
-                                            try? await self.connect()
                                         }
                                     }
                                 }
@@ -819,6 +750,10 @@ import Logging
         /// - Returns: The received data chunk
         /// - Throws: Network errors or transport failures
         private func receiveData() async throws -> Data {
+            // Defensive guard: NWConnection fires receive completion exactly once,
+            // but the lock prevents double-resume if that contract ever changes.
+            let receiveResumed = OSAllocatedUnfairLock(initialState: false)
+
             return try await withCheckedThrowingContinuation {
                 [weak self] (continuation: CheckedContinuation<Data, Swift.Error>) in
                 guard let self = self else {
@@ -828,41 +763,12 @@ import Logging
 
                 let maxLength = bufferConfig.maxReceiveBufferSize ?? Int.max
                 connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) {
-                    content, _, isComplete, error in
-                    if let error = error {
-                        continuation.resume(throwing: MCPError.transportError(error))
-                    } else if let content = content {
-                        continuation.resume(returning: content)
-                    } else if isComplete {
-                        self.logger.trace("Connection completed by peer")
-                        continuation.resume(throwing: MCPError.connectionClosed)
-                    } else {
-                        continuation.resume(returning: Data())
-                    Task { @MainActor in
-                        if !receiveContinuationResumed {
-                            receiveContinuationResumed = true
-                            if let error = error {
-                                continuation.resume(throwing: MCPError.transportError(error))
-                            } else if let content = content {
-                                continuation.resume(returning: content)
-                            } else if isComplete {
-                                self.logger.trace("Connection completed by peer")
-                                continuation.resume(throwing: MCPError.connectionClosed)
-                            } else {
-                                // EOF: Resume with empty data instead of throwing an error
-                                continuation.resume(returning: Data())
-                            }
-                        }
-                    if let error = error {
-                        continuation.resume(throwing: MCPError.transportError(error))
-                    } else if let content = content {
-                        continuation.resume(returning: content)
-                    } else if isComplete {
-                        self.logger.trace("Connection completed by peer")
-                        continuation.resume(throwing: MCPError.connectionClosed)
-                    } else {
-                        continuation.resume(returning: Data())
-                    [weak self, continuation] content, _, isComplete, error in
+                    [weak self] content, _, isComplete, error in
+                    let alreadyResumed = receiveResumed.withLock { val in
+                        let was = val; val = true; return was
+                    }
+                    guard !alreadyResumed else { return }
+
                     if let error = error {
                         continuation.resume(throwing: MCPError.transportError(error))
                     } else if let content = content {
