@@ -1,0 +1,788 @@
+- generic [ref=e3]:
+  - banner [ref=e4]:
+    - generic [ref=e5]:
+      - heading "difit" [level=1] [ref=e6]:
+        - img "difit" [ref=e7]
+      - generic [ref=e10]:
+        - button "Toggle file tree panel" [expanded] [ref=e11] [cursor=pointer]:
+          - img [ref=e12]
+        - button "Settings" [ref=e15] [cursor=pointer]:
+          - img [ref=e16]
+    - generic [ref=e20]:
+      - generic [ref=e21]:
+        - generic [ref=e22]:
+          - button "Split" [ref=e23] [cursor=pointer]:
+            - img [ref=e24]
+            - text: Split
+          - button "Unified" [ref=e26] [cursor=pointer]:
+            - img [ref=e27]
+            - text: Unified
+        - checkbox "Ignore Whitespace" [checked] [ref=e28] [cursor=pointer]:
+          - img [ref=e30]
+          - generic [ref=e32]: Ignore Whitespace
+      - generic [ref=e33]:
+        - generic [ref=e35]:
+          - button "Copy All Prompt (3)" [ref=e36] [cursor=pointer]:
+            - img [ref=e37]
+            - text: Copy All Prompt (3)
+          - button "More options" [ref=e40] [cursor=pointer]:
+            - img [ref=e41]
+        - generic [ref=e44]: 0 / 2 files viewed
+        - generic [ref=e47]:
+          - text: "Reviewing:"
+          - code [ref=e48]: stdin diff
+  - generic [ref=e49]:
+    - complementary [ref=e51]:
+      - generic [ref=e53]:
+        - generic [ref=e54]:
+          - generic [ref=e55]:
+            - heading "Files changed (2)" [level=3] [ref=e56]
+            - button "Collapse all" [ref=e57] [cursor=pointer]:
+              - img [ref=e58]
+          - generic [ref=e61]:
+            - img [ref=e62]
+            - textbox "Filter files..." [ref=e65]
+        - generic [ref=e66]:
+          - generic [ref=e67] [cursor=pointer]:
+            - checkbox "Mark as reviewed" [ref=e68]
+            - img [ref=e70]
+            - generic "Package.swift" [ref=e72]
+            - generic [ref=e73]:
+              - img [ref=e74]
+              - text: "2"
+          - generic [ref=e76]:
+            - generic [ref=e77] [cursor=pointer]:
+              - img [ref=e78]
+              - img [ref=e80]
+              - generic "Sources/MCP/Server" [ref=e82]
+            - generic [ref=e83] [cursor=pointer]:
+              - checkbox "Mark as reviewed" [ref=e84]
+              - img [ref=e86]
+              - generic "Sources/MCP/Server/Server.swift" [ref=e88]: Server.swift
+              - generic [ref=e89]:
+                - img [ref=e90]
+                - text: "1"
+      - generic [ref=e92]:
+        - button "Shortcuts" [ref=e93] [cursor=pointer]:
+          - img [ref=e94]
+          - generic [ref=e96]: Shortcuts
+        - link "Star on GitHub GitHub" [ref=e97] [cursor=pointer]:
+          - /url: https://github.com/yoshiko-pg/difit
+          - generic [ref=e98]: Star on GitHub
+          - img "GitHub" [ref=e99]
+    - generic "Drag to resize file list" [ref=e101]
+    - main [ref=e102]:
+      - generic [ref=e104]:
+        - generic [ref=e105]:
+          - generic [ref=e106]:
+            - button "Collapse file (Alt+Click to collapse all)" [ref=e107] [cursor=pointer]:
+              - img [ref=e108]
+            - img [ref=e110]
+            - heading "Package.swift" [level=2] [ref=e112]
+            - button "Copy file path" [ref=e113] [cursor=pointer]:
+              - img [ref=e114]
+          - generic [ref=e117]:
+            - generic [ref=e118]:
+              - generic [ref=e119]: "+8"
+              - generic [ref=e120]: "-10"
+            - button "Viewed" [ref=e121] [cursor=pointer]:
+              - img [ref=e122]
+              - text: Viewed
+        - generic [ref=e124]:
+          - table [ref=e127]:
+            - rowgroup [ref=e128]:
+              - row "1 // swift-tools-version:6.1 1 // swift-tools-version:6.3" [ref=e129] [cursor=pointer]:
+                - cell "1" [ref=e130]
+                - cell "// swift-tools-version:6.1" [ref=e131]:
+                  - generic [ref=e133]: // swift-tools-version:6.1
+                - cell "1" [ref=e134]
+                - cell "// swift-tools-version:6.3" [ref=e135]:
+                  - generic [ref=e137]: // swift-tools-version:6.3
+              - row "2 // The swift-tools-version declares the minimum version of Swift required to build this package. 2 // The swift-tools-version declares the minimum version of Swift required to build this package." [ref=e138] [cursor=pointer]:
+                - cell "2" [ref=e139]
+                - cell "// The swift-tools-version declares the minimum version of Swift required to build this package." [ref=e140]:
+                  - generic [ref=e144]: // The swift-tools-version declares the minimum version of Swift required to build this package.
+                - cell "2" [ref=e145]
+                - cell "// The swift-tools-version declares the minimum version of Swift required to build this package." [ref=e146]:
+                  - generic [ref=e150]: // The swift-tools-version declares the minimum version of Swift required to build this package.
+              - row "3 3" [ref=e151] [cursor=pointer]:
+                - cell "3" [ref=e152]
+                - cell [ref=e153]
+                - cell "3" [ref=e156]
+                - cell [ref=e157]
+              - row "4 import PackageDescription 4 import PackageDescription" [ref=e160] [cursor=pointer]:
+                - cell "4" [ref=e161]
+                - cell "import PackageDescription" [ref=e162]:
+                  - generic [ref=e165]:
+                    - generic [ref=e166]: import
+                    - generic [ref=e168]: PackageDescription
+                - cell "4" [ref=e169]
+                - cell "import PackageDescription" [ref=e170]:
+                  - generic [ref=e173]:
+                    - generic [ref=e174]: import
+                    - generic [ref=e176]: PackageDescription
+          - generic [ref=e177]:
+            - button "Expand all 1 hidden lines" [ref=e179] [cursor=pointer]:
+              - img [ref=e180]
+            - generic [ref=e183]: 1 line
+          - table [ref=e186]:
+            - rowgroup [ref=e187]:
+              - row "6 let package = Package( 6 let package = Package(" [ref=e188] [cursor=pointer]:
+                - cell "6" [ref=e189]
+                - cell "let package = Package(" [ref=e190]:
+                  - generic [ref=e193]:
+                    - generic [ref=e194]: let
+                    - generic [ref=e195]: package
+                    - text: =
+                    - generic [ref=e197]: Package
+                    - text: (
+                - cell "6" [ref=e198]
+                - cell "let package = Package(" [ref=e199]:
+                  - generic [ref=e202]:
+                    - generic [ref=e203]: let
+                    - generic [ref=e204]: package
+                    - text: =
+                    - generic [ref=e206]: Package
+                    - text: (
+              - 'row "7 name: \"mcp-swift-sdk\", 7 name: \"mcp-swift-sdk\"," [ref=e207] [cursor=pointer]':
+                - cell "7" [ref=e208]
+                - 'cell "name: \"mcp-swift-sdk\"," [ref=e209]':
+                  - generic [ref=e212]:
+                    - generic [ref=e213]: name
+                    - text: ":"
+                    - text: "\"mcp-swift-sdk\","
+                - cell "7" [ref=e215]
+                - 'cell "name: \"mcp-swift-sdk\"," [ref=e216]':
+                  - generic [ref=e219]:
+                    - generic [ref=e220]: name
+                    - text: ":"
+                    - text: "\"mcp-swift-sdk\","
+              - 'row "8 platforms: [ 8 platforms: [" [ref=e222] [cursor=pointer]':
+                - cell "8" [ref=e223]
+                - 'cell "platforms: [" [ref=e224]':
+                  - generic [ref=e227]:
+                    - generic [ref=e228]: platforms
+                    - text: ":"
+                    - text: "["
+                - cell "8" [ref=e230]
+                - 'cell "platforms: [" [ref=e231]':
+                  - generic [ref=e234]:
+                    - generic [ref=e235]: platforms
+                    - text: ":"
+                    - text: "["
+              - row "9 .macOS(\"13.0\"), 9 .macOS(\"26.0\")," [ref=e237] [cursor=pointer]:
+                - cell "9" [ref=e238]
+                - cell ".macOS(\"13.0\")," [ref=e239]:
+                  - generic [ref=e241]: .macOS("13.0"),
+                - cell "9" [ref=e242]
+                - cell ".macOS(\"26.0\")," [ref=e243]:
+                  - generic [ref=e245]: .macOS("26.0"),
+              - row "10 .macCatalyst(\"16.0\"), 10 .macCatalyst(\"26.0\")," [ref=e246] [cursor=pointer]:
+                - cell "10" [ref=e247]
+                - cell ".macCatalyst(\"16.0\")," [ref=e248]:
+                  - generic [ref=e250]: .macCatalyst("16.0"),
+                - cell "10" [ref=e251]
+                - cell ".macCatalyst(\"26.0\")," [ref=e252]:
+                  - generic [ref=e254]: .macCatalyst("26.0"),
+              - row "11 .iOS(\"16.0\"), 11 .iOS(\"26.0\")," [ref=e255] [cursor=pointer]:
+                - cell "11" [ref=e256]
+                - cell ".iOS(\"16.0\")," [ref=e257]:
+                  - generic [ref=e259]: .iOS("16.0"),
+                - cell "11" [ref=e260]
+                - cell ".iOS(\"26.0\")," [ref=e261]:
+                  - generic [ref=e263]: .iOS("26.0"),
+              - row "12 .watchOS(\"9.0\"), 12 .watchOS(\"26.0\")," [ref=e264] [cursor=pointer]:
+                - cell "12" [ref=e265]
+                - cell ".watchOS(\"9.0\")," [ref=e266]:
+                  - generic [ref=e268]: .watchOS("9.0"),
+                - cell "12" [ref=e269]
+                - cell ".watchOS(\"26.0\")," [ref=e270]:
+                  - generic [ref=e272]: .watchOS("26.0"),
+              - row "13 .tvOS(\"16.0\"), 13 .tvOS(\"26.0\")," [ref=e273] [cursor=pointer]:
+                - cell "13" [ref=e274]
+                - cell ".tvOS(\"16.0\")," [ref=e275]:
+                  - generic [ref=e277]: .tvOS("16.0"),
+                - cell "13" [ref=e278]
+                - cell ".tvOS(\"26.0\")," [ref=e279]:
+                  - generic [ref=e281]: .tvOS("26.0"),
+              - row "14 .visionOS(\"1.0\"), 14 .visionOS(\"26.0\")," [ref=e282] [cursor=pointer]:
+                - cell "14" [ref=e283]
+                - cell ".visionOS(\"1.0\")," [ref=e284]:
+                  - generic [ref=e286]: .visionOS("1.0"),
+                - cell "14" [ref=e287]
+                - cell ".visionOS(\"26.0\")," [ref=e288]:
+                  - generic [ref=e290]: .visionOS("26.0"),
+              - 'row "Package.swift:9-14 Copy Prompt Reply Platform versions bumped to 26.0 across the board — this targets macOS 26 (Tahoe), iOS 26, etc. Confirms the SDK is forward-looking for the 2026 platform cycle. Note: this drops support for earlier OS versions. Resolve thread" [ref=e291]':
+                - 'cell "Package.swift:9-14 Copy Prompt Reply Platform versions bumped to 26.0 across the board — this targets macOS 26 (Tahoe), iOS 26, etc. Confirms the SDK is forward-looking for the 2026 platform cycle. Note: this drops support for earlier OS versions. Resolve thread" [ref=e292]':
+                  - generic [ref=e296]:
+                    - generic [ref=e297]:
+                      - generic [ref=e299]: Package.swift:9-14
+                      - generic [ref=e300]:
+                        - button "Copy Prompt" [ref=e301] [cursor=pointer]:
+                          - generic [ref=e302]:
+                            - img [ref=e303]
+                            - text: Copy Prompt
+                        - button "Reply" [ref=e306] [cursor=pointer]:
+                          - img [ref=e307]
+                    - generic [ref=e312]:
+                      - generic [ref=e314]: "Platform versions bumped to 26.0 across the board — this targets macOS 26 (Tahoe), iOS 26, etc. Confirms the SDK is forward-looking for the 2026 platform cycle. Note: this drops support for earlier OS versions."
+                      - button "Resolve thread" [ref=e316] [cursor=pointer]:
+                        - img [ref=e317]
+              - row "15 ], 15 ]," [ref=e319] [cursor=pointer]:
+                - cell "15" [ref=e320]
+                - cell "]," [ref=e321]:
+                  - generic [ref=e324]: "],"
+                - cell "15" [ref=e326]
+                - cell "]," [ref=e327]:
+                  - generic [ref=e330]: "],"
+              - 'row "16 products: [ 16 products: [" [ref=e332] [cursor=pointer]':
+                - cell "16" [ref=e333]
+                - 'cell "products: [" [ref=e334]':
+                  - generic [ref=e337]:
+                    - generic [ref=e338]: products
+                    - text: ":"
+                    - text: "["
+                - cell "16" [ref=e340]
+                - 'cell "products: [" [ref=e341]':
+                  - generic [ref=e344]:
+                    - generic [ref=e345]: products
+                    - text: ":"
+                    - text: "["
+              - row "17 // Products define the executables and libraries a package produces, making them visible to other packages. 17 // Products define the executables and libraries a package produces, making them visible to other packages." [ref=e347] [cursor=pointer]:
+                - cell "17" [ref=e348]
+                - cell "// Products define the executables and libraries a package produces, making them visible to other packages." [ref=e349]:
+                  - generic [ref=e354]: // Products define the executables and libraries a package produces, making them visible to other packages.
+                - cell "17" [ref=e355]
+                - cell "// Products define the executables and libraries a package produces, making them visible to other packages." [ref=e356]:
+                  - generic [ref=e361]: // Products define the executables and libraries a package produces, making them visible to other packages.
+          - generic [ref=e362]:
+            - generic [ref=e363]:
+              - button "Expand 20 hidden lines above" [ref=e364] [cursor=pointer]:
+                - img [ref=e365]
+              - button "Expand 20 hidden lines below" [ref=e367] [cursor=pointer]:
+                - img [ref=e368]
+            - generic [ref=e370]: 24 lines
+          - table [ref=e373]:
+            - rowgroup [ref=e374]:
+              - 'row "42 name: \"EventSource\", package: \"eventsource\", 42 name: \"EventSource\", package: \"eventsource\"," [ref=e375] [cursor=pointer]':
+                - cell "42" [ref=e376]
+                - 'cell "name: \"EventSource\", package: \"eventsource\"," [ref=e377]':
+                  - generic [ref=e380]:
+                    - generic [ref=e381]: name
+                    - text: ":"
+                    - text: "\"EventSource\","
+                    - generic [ref=e383]: package
+                    - text: ":"
+                    - text: "\"eventsource\","
+                - cell "42" [ref=e385]
+                - 'cell "name: \"EventSource\", package: \"eventsource\"," [ref=e386]':
+                  - generic [ref=e389]:
+                    - generic [ref=e390]: name
+                    - text: ":"
+                    - text: "\"EventSource\","
+                    - generic [ref=e392]: package
+                    - text: ":"
+                    - text: "\"eventsource\","
+              - 'row "43 condition: .when(platforms: [.macOS, .iOS, .tvOS, .visionOS, .watchOS, .macCatalyst])), 43 condition: .when(platforms: [.macOS, .iOS, .tvOS, .visionOS, .watchOS, .macCatalyst]))," [ref=e394] [cursor=pointer]':
+                - cell "43" [ref=e395]
+                - 'cell "condition: .when(platforms: [.macOS, .iOS, .tvOS, .visionOS, .watchOS, .macCatalyst]))," [ref=e396]':
+                  - generic [ref=e399]:
+                    - generic [ref=e400]: condition
+                    - text: ":"
+                    - text: .
+                    - generic [ref=e402]: when
+                    - text: (
+                    - generic [ref=e403]: platforms
+                    - text: ":"
+                    - text: "[."
+                    - generic [ref=e405]: macOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e407]: iOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e409]: tvOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e411]: visionOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e413]: watchOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e415]: macCatalyst
+                    - text: "])),"
+                - cell "43" [ref=e416]
+                - 'cell "condition: .when(platforms: [.macOS, .iOS, .tvOS, .visionOS, .watchOS, .macCatalyst]))," [ref=e417]':
+                  - generic [ref=e420]:
+                    - generic [ref=e421]: condition
+                    - text: ":"
+                    - text: .
+                    - generic [ref=e423]: when
+                    - text: (
+                    - generic [ref=e424]: platforms
+                    - text: ":"
+                    - text: "[."
+                    - generic [ref=e426]: macOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e428]: iOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e430]: tvOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e432]: visionOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e434]: watchOS
+                    - text: ","
+                    - text: .
+                    - generic [ref=e436]: macCatalyst
+                    - text: "])),"
+              - row "44 ], 44 ]," [ref=e437] [cursor=pointer]:
+                - cell "44" [ref=e438]
+                - cell "]," [ref=e439]:
+                  - generic [ref=e442]: "],"
+                - cell "44" [ref=e444]
+                - cell "]," [ref=e445]:
+                  - generic [ref=e448]: "],"
+              - 'row "45 swiftSettings: [ 45 swiftSettings: []" [ref=e450] [cursor=pointer]':
+                - cell "45" [ref=e451]
+                - 'cell "swiftSettings: [" [ref=e452]':
+                  - generic [ref=e454]: "swiftSettings: ["
+                - cell "45" [ref=e455]
+                - 'cell "swiftSettings: []" [ref=e456]':
+                  - generic [ref=e458]: "swiftSettings: []"
+              - row "46 .enableUpcomingFeature(\"StrictConcurrency\")" [ref=e459] [cursor=pointer]:
+                - cell "46" [ref=e460]
+                - cell ".enableUpcomingFeature(\"StrictConcurrency\")" [ref=e461]:
+                  - generic [ref=e464]:
+                    - text: .
+                    - generic [ref=e466]: enableUpcomingFeature
+                    - text: ("StrictConcurrency")
+                - cell [ref=e467]
+                - cell [ref=e468]
+              - row "Package.swift:46 Copy Prompt Reply StrictConcurrency upcoming feature removed. With Swift 6.3, strict concurrency is the default — this setting is no longer needed. Clean removal. Resolve thread" [ref=e469]:
+                - cell "Package.swift:46 Copy Prompt Reply StrictConcurrency upcoming feature removed. With Swift 6.3, strict concurrency is the default — this setting is no longer needed. Clean removal. Resolve thread" [ref=e470]:
+                  - generic [ref=e474]:
+                    - generic [ref=e475]:
+                      - generic [ref=e477]: Package.swift:46
+                      - generic [ref=e478]:
+                        - button "Copy Prompt" [ref=e479] [cursor=pointer]:
+                          - generic [ref=e480]:
+                            - img [ref=e481]
+                            - text: Copy Prompt
+                        - button "Reply" [ref=e484] [cursor=pointer]:
+                          - img [ref=e485]
+                    - generic [ref=e490]:
+                      - generic [ref=e492]: StrictConcurrency upcoming feature removed. With Swift 6.3, strict concurrency is the default — this setting is no longer needed. Clean removal.
+                      - button "Resolve thread" [ref=e494] [cursor=pointer]:
+                        - img [ref=e495]
+              - row "47 ]" [ref=e497] [cursor=pointer]:
+                - cell "47" [ref=e498]
+                - cell "]" [ref=e499]:
+                  - generic [ref=e502]: "]"
+                - cell [ref=e504]
+                - cell [ref=e505]
+              - row "48 ), 46 )," [ref=e506] [cursor=pointer]:
+                - cell "48" [ref=e507]
+                - cell ")," [ref=e508]:
+                  - generic [ref=e511]: ),
+                - cell "46" [ref=e513]
+                - cell ")," [ref=e514]:
+                  - generic [ref=e517]: ),
+              - row "49 .testTarget( 47 .testTarget(" [ref=e519] [cursor=pointer]:
+                - cell "49" [ref=e520]
+                - cell ".testTarget(" [ref=e521]:
+                  - generic [ref=e524]:
+                    - text: .
+                    - generic [ref=e526]: testTarget
+                    - text: (
+                - cell "47" [ref=e527]
+                - cell ".testTarget(" [ref=e528]:
+                  - generic [ref=e531]:
+                    - text: .
+                    - generic [ref=e533]: testTarget
+                    - text: (
+              - 'row "50 name: \"MCPTests\", 48 name: \"MCPTests\"," [ref=e534] [cursor=pointer]':
+                - cell "50" [ref=e535]
+                - 'cell "name: \"MCPTests\"," [ref=e536]':
+                  - generic [ref=e539]:
+                    - generic [ref=e540]: name
+                    - text: ":"
+                    - text: "\"MCPTests\","
+                - cell "48" [ref=e542]
+                - 'cell "name: \"MCPTests\"," [ref=e543]':
+                  - generic [ref=e546]:
+                    - generic [ref=e547]: name
+                    - text: ":"
+                    - text: "\"MCPTests\","
+      - generic [ref=e550]:
+        - generic [ref=e551]:
+          - generic [ref=e552]:
+            - button "Collapse file (Alt+Click to collapse all)" [ref=e553] [cursor=pointer]:
+              - img [ref=e554]
+            - img [ref=e556]
+            - heading "Sources/MCP/Server/Server.swift" [level=2] [ref=e558]
+            - button "Copy file path" [ref=e559] [cursor=pointer]:
+              - img [ref=e560]
+          - generic [ref=e563]:
+            - generic [ref=e564]:
+              - generic [ref=e565]: "+5"
+              - generic [ref=e566]: "-1"
+            - button "Viewed" [ref=e567] [cursor=pointer]:
+              - img [ref=e568]
+              - text: Viewed
+        - generic [ref=e570]:
+          - generic [ref=e571]:
+            - button "Expand 20 hidden lines below" [ref=e573] [cursor=pointer]:
+              - img [ref=e574]
+            - generic [ref=e576]: 115 lines
+          - table [ref=e579]:
+            - rowgroup [ref=e580]:
+              - 'row "116 public var resources: Resources? 116 public var resources: Resources?" [ref=e581] [cursor=pointer]':
+                - cell "116" [ref=e582]
+                - 'cell "public var resources: Resources?" [ref=e583]':
+                  - generic [ref=e586]:
+                    - generic [ref=e588]: public
+                    - generic [ref=e590]: var
+                    - generic [ref=e591]: resources
+                    - text: ":"
+                    - generic [ref=e593]: Resources
+                    - text: "?"
+                - cell "116" [ref=e594]
+                - 'cell "public var resources: Resources?" [ref=e595]':
+                  - generic [ref=e598]:
+                    - generic [ref=e600]: public
+                    - generic [ref=e602]: var
+                    - generic [ref=e603]: resources
+                    - text: ":"
+                    - generic [ref=e605]: Resources
+                    - text: "?"
+              - row "117 /// Tools capabilities 117 /// Tools capabilities" [ref=e606] [cursor=pointer]:
+                - cell "117" [ref=e607]
+                - cell "/// Tools capabilities" [ref=e608]:
+                  - generic [ref=e613]: /// Tools capabilities
+                - cell "117" [ref=e614]
+                - cell "/// Tools capabilities" [ref=e615]:
+                  - generic [ref=e620]: /// Tools capabilities
+              - 'row "118 public var tools: Tools? 118 public var tools: Tools?" [ref=e621] [cursor=pointer]':
+                - cell "118" [ref=e622]
+                - 'cell "public var tools: Tools?" [ref=e623]':
+                  - generic [ref=e626]:
+                    - generic [ref=e628]: public
+                    - generic [ref=e630]: var
+                    - generic [ref=e631]: tools
+                    - text: ":"
+                    - generic [ref=e633]: Tools
+                    - text: "?"
+                - cell "118" [ref=e634]
+                - 'cell "public var tools: Tools?" [ref=e635]':
+                  - generic [ref=e638]:
+                    - generic [ref=e640]: public
+                    - generic [ref=e642]: var
+                    - generic [ref=e643]: tools
+                    - text: ":"
+                    - generic [ref=e645]: Tools
+                    - text: "?"
+              - row "119 /// Experimental capabilities" [ref=e646] [cursor=pointer]:
+                - cell [ref=e647]
+                - cell [ref=e648]
+                - cell "119" [ref=e649]
+                - cell "/// Experimental capabilities" [ref=e650]:
+                  - generic [ref=e655]: /// Experimental capabilities
+              - 'row "120 public var experimental: [String: [String: Value]]?" [ref=e656] [cursor=pointer]':
+                - cell [ref=e657]
+                - cell [ref=e658]
+                - cell "120" [ref=e659]
+                - 'cell "public var experimental: [String: [String: Value]]?" [ref=e660]':
+                  - generic [ref=e663]:
+                    - generic [ref=e665]: public
+                    - generic [ref=e667]: var
+                    - generic [ref=e668]: experimental
+                    - text: ":"
+                    - text: "["
+                    - generic [ref=e670]: String
+                    - text: ":"
+                    - text: "["
+                    - generic [ref=e672]: String
+                    - text: ":"
+                    - generic [ref=e674]: Value
+                    - text: "]]?"
+              - 'row "Sources/MCP/Server/Server.swift:119-120 Copy Prompt Reply New `experimental` property on ServerCapabilities. This aligns with the MCP spec''s experimental capabilities field. Type `[String: [String: Value]]` matches the spec''s nested object shape. Good addition — this was one of the minor gaps identified in our spec analysis. Resolve thread Reply to thread Cancel Reply" [ref=e1007]':
+                - 'cell "Sources/MCP/Server/Server.swift:119-120 Copy Prompt Reply New `experimental` property on ServerCapabilities. This aligns with the MCP spec''s experimental capabilities field. Type `[String: [String: Value]]` matches the spec''s nested object shape. Good addition — this was one of the minor gaps identified in our spec analysis. Resolve thread Reply to thread Cancel Reply" [ref=e1008]':
+                  - generic [ref=e680]:
+                    - generic [ref=e681]:
+                      - generic [ref=e683]: Sources/MCP/Server/Server.swift:119-120
+                      - generic [ref=e684]:
+                        - button "Copy Prompt" [ref=e685] [cursor=pointer]:
+                          - generic [ref=e686]:
+                            - img [ref=e687]
+                            - text: Copy Prompt
+                        - button "Reply" [ref=e690] [cursor=pointer]:
+                          - img [ref=e691]
+                    - generic [ref=e695]:
+                      - generic [ref=e696]:
+                        - generic [ref=e698]: "New `experimental` property on ServerCapabilities. This aligns with the MCP spec's experimental capabilities field. Type `[String: [String: Value]]` matches the spec's nested object shape. Good addition — this was one of the minor gaps identified in our spec analysis."
+                        - button "Resolve thread" [ref=e700] [cursor=pointer]:
+                          - img [ref=e701]
+                      - generic [ref=e1010]:
+                        - generic [ref=e1012]: Reply to thread
+                        - textbox "Write a reply..." [active] [ref=e1013]
+                        - generic [ref=e1014]:
+                          - button "Cancel" [ref=e1015] [cursor=pointer]
+                          - button "Reply" [disabled] [ref=e1016] [cursor=pointer]
+              - row "119 121" [ref=e703] [cursor=pointer]:
+                - cell "119" [ref=e704]
+                - cell [ref=e705]
+                - cell "121" [ref=e708]
+                - cell [ref=e709]
+              - row "120 public init( 122 public init(" [ref=e712] [cursor=pointer]:
+                - cell "120" [ref=e713]
+                - cell "public init(" [ref=e714]:
+                  - generic [ref=e717]:
+                    - generic [ref=e719]: public
+                    - generic [ref=e721]: init
+                    - text: (
+                - cell "122" [ref=e722]
+                - cell "public init(" [ref=e723]:
+                  - generic [ref=e726]:
+                    - generic [ref=e728]: public
+                    - generic [ref=e730]: init
+                    - text: (
+              - 'row "121 completions: Completions? = nil, 123 completions: Completions? = nil," [ref=e731] [cursor=pointer]':
+                - cell "121" [ref=e732]
+                - 'cell "completions: Completions? = nil," [ref=e733]':
+                  - generic [ref=e736]:
+                    - generic [ref=e737]: completions
+                    - text: ":"
+                    - generic [ref=e739]: Completions
+                    - text: "?"
+                    - text: =
+                    - generic [ref=e742]: nil
+                    - text: ","
+                - cell "123" [ref=e743]
+                - 'cell "completions: Completions? = nil," [ref=e744]':
+                  - generic [ref=e747]:
+                    - generic [ref=e748]: completions
+                    - text: ":"
+                    - generic [ref=e750]: Completions
+                    - text: "?"
+                    - text: =
+                    - generic [ref=e753]: nil
+                    - text: ","
+              - 'row "122 logging: Logging? = nil, 124 logging: Logging? = nil," [ref=e754] [cursor=pointer]':
+                - cell "122" [ref=e755]
+                - 'cell "logging: Logging? = nil," [ref=e756]':
+                  - generic [ref=e759]:
+                    - generic [ref=e760]: logging
+                    - text: ":"
+                    - generic [ref=e762]: Logging
+                    - text: "?"
+                    - text: =
+                    - generic [ref=e765]: nil
+                    - text: ","
+                - cell "124" [ref=e766]
+                - 'cell "logging: Logging? = nil," [ref=e767]':
+                  - generic [ref=e770]:
+                    - generic [ref=e771]: logging
+                    - text: ":"
+                    - generic [ref=e773]: Logging
+                    - text: "?"
+                    - text: =
+                    - generic [ref=e776]: nil
+                    - text: ","
+              - 'row "123 prompts: Prompts? = nil, 125 prompts: Prompts? = nil," [ref=e777] [cursor=pointer]':
+                - cell "123" [ref=e778]
+                - 'cell "prompts: Prompts? = nil," [ref=e779]':
+                  - generic [ref=e782]:
+                    - generic [ref=e783]: prompts
+                    - text: ":"
+                    - generic [ref=e785]: Prompts
+                    - text: "?"
+                    - text: =
+                    - generic [ref=e788]: nil
+                    - text: ","
+                - cell "125" [ref=e789]
+                - 'cell "prompts: Prompts? = nil," [ref=e790]':
+                  - generic [ref=e793]:
+                    - generic [ref=e794]: prompts
+                    - text: ":"
+                    - generic [ref=e796]: Prompts
+                    - text: "?"
+                    - text: =
+                    - generic [ref=e799]: nil
+                    - text: ","
+              - 'row "124 resources: Resources? = nil, 126 resources: Resources? = nil," [ref=e800] [cursor=pointer]':
+                - cell "124" [ref=e801]
+                - 'cell "resources: Resources? = nil," [ref=e802]':
+                  - generic [ref=e805]:
+                    - generic [ref=e806]: resources
+                    - text: ":"
+                    - generic [ref=e808]: Resources
+                    - text: "?"
+                    - text: =
+                    - generic [ref=e811]: nil
+                    - text: ","
+                - cell "126" [ref=e812]
+                - 'cell "resources: Resources? = nil," [ref=e813]':
+                  - generic [ref=e816]:
+                    - generic [ref=e817]: resources
+                    - text: ":"
+                    - generic [ref=e819]: Resources
+                    - text: "?"
+                    - text: =
+                    - generic [ref=e822]: nil
+                    - text: ","
+              - 'row "125 tools: Tools? = nil 127 tools: Tools? = nil," [ref=e823] [cursor=pointer]':
+                - cell "125" [ref=e824]
+                - 'cell "tools: Tools? = nil" [ref=e825]':
+                  - generic [ref=e827]: "tools: Tools? = nil"
+                - cell "127" [ref=e828]
+                - 'cell "tools: Tools? = nil," [ref=e829]':
+                  - generic [ref=e831]: "tools: Tools? = nil,"
+              - 'row "128 experimental: [String: [String: Value]]? = nil" [ref=e832] [cursor=pointer]':
+                - cell [ref=e833]
+                - cell [ref=e834]
+                - cell "128" [ref=e835]
+                - 'cell "experimental: [String: [String: Value]]? = nil" [ref=e836]':
+                  - generic [ref=e839]:
+                    - generic [ref=e840]: experimental
+                    - text: ":"
+                    - text: "["
+                    - generic [ref=e842]: String
+                    - text: ":"
+                    - text: "["
+                    - generic [ref=e844]: String
+                    - text: ":"
+                    - generic [ref=e846]: Value
+                    - text: "]]?"
+                    - text: =
+                    - generic [ref=e849]: nil
+              - 'row "126 ) { 129 ) {" [ref=e850] [cursor=pointer]':
+                - cell "126" [ref=e851]
+                - 'cell ") {" [ref=e852]':
+                  - generic [ref=e855]:
+                    - text: )
+                    - text: "{"
+                - cell "129" [ref=e858]
+                - 'cell ") {" [ref=e859]':
+                  - generic [ref=e862]:
+                    - text: )
+                    - text: "{"
+              - row "127 self.completions = completions 130 self.completions = completions" [ref=e865] [cursor=pointer]:
+                - cell "127" [ref=e866]
+                - cell "self.completions = completions" [ref=e867]:
+                  - generic [ref=e870]:
+                    - generic [ref=e872]: self
+                    - text: .
+                    - generic [ref=e873]: completions
+                    - text: =
+                    - generic [ref=e874]: completions
+                - cell "130" [ref=e875]
+                - cell "self.completions = completions" [ref=e876]:
+                  - generic [ref=e879]:
+                    - generic [ref=e881]: self
+                    - text: .
+                    - generic [ref=e882]: completions
+                    - text: =
+                    - generic [ref=e883]: completions
+              - row "128 self.logging = logging 131 self.logging = logging" [ref=e884] [cursor=pointer]:
+                - cell "128" [ref=e885]
+                - cell "self.logging = logging" [ref=e886]:
+                  - generic [ref=e889]:
+                    - generic [ref=e891]: self
+                    - text: .
+                    - generic [ref=e892]: logging
+                    - text: =
+                    - generic [ref=e893]: logging
+                - cell "131" [ref=e894]
+                - cell "self.logging = logging" [ref=e895]:
+                  - generic [ref=e898]:
+                    - generic [ref=e900]: self
+                    - text: .
+                    - generic [ref=e901]: logging
+                    - text: =
+                    - generic [ref=e902]: logging
+              - row "129 self.prompts = prompts 132 self.prompts = prompts" [ref=e903] [cursor=pointer]:
+                - cell "129" [ref=e904]
+                - cell "self.prompts = prompts" [ref=e905]:
+                  - generic [ref=e908]:
+                    - generic [ref=e910]: self
+                    - text: .
+                    - generic [ref=e911]: prompts
+                    - text: =
+                    - generic [ref=e912]: prompts
+                - cell "132" [ref=e913]
+                - cell "self.prompts = prompts" [ref=e914]:
+                  - generic [ref=e917]:
+                    - generic [ref=e919]: self
+                    - text: .
+                    - generic [ref=e920]: prompts
+                    - text: =
+                    - generic [ref=e921]: prompts
+              - row "130 self.resources = resources 133 self.resources = resources" [ref=e922] [cursor=pointer]:
+                - cell "130" [ref=e923]
+                - cell "self.resources = resources" [ref=e924]:
+                  - generic [ref=e927]:
+                    - generic [ref=e929]: self
+                    - text: .
+                    - generic [ref=e930]: resources
+                    - text: =
+                    - generic [ref=e931]: resources
+                - cell "133" [ref=e932]
+                - cell "self.resources = resources" [ref=e933]:
+                  - generic [ref=e936]:
+                    - generic [ref=e938]: self
+                    - text: .
+                    - generic [ref=e939]: resources
+                    - text: =
+                    - generic [ref=e940]: resources
+              - row "131 self.tools = tools 134 self.tools = tools" [ref=e941] [cursor=pointer]:
+                - cell "131" [ref=e942]
+                - cell "self.tools = tools" [ref=e943]:
+                  - generic [ref=e946]:
+                    - generic [ref=e948]: self
+                    - text: .
+                    - generic [ref=e949]: tools
+                    - text: =
+                    - generic [ref=e950]: tools
+                - cell "134" [ref=e951]
+                - cell "self.tools = tools" [ref=e952]:
+                  - generic [ref=e955]:
+                    - generic [ref=e957]: self
+                    - text: .
+                    - generic [ref=e958]: tools
+                    - text: =
+                    - generic [ref=e959]: tools
+              - row "135 self.experimental = experimental" [ref=e960] [cursor=pointer]:
+                - cell [ref=e961]
+                - cell [ref=e962]
+                - cell "135" [ref=e963]
+                - cell "self.experimental = experimental" [ref=e964]:
+                  - generic [ref=e967]:
+                    - generic [ref=e969]: self
+                    - text: .
+                    - generic [ref=e970]: experimental
+                    - text: =
+                    - generic [ref=e971]: experimental
+              - 'row "132 } 136 }" [ref=e972] [cursor=pointer]':
+                - cell "132" [ref=e973]
+                - 'cell "}" [ref=e974]':
+                  - generic [ref=e977]: "}"
+                - cell "136" [ref=e979]
+                - 'cell "}" [ref=e980]':
+                  - generic [ref=e983]: "}"
+              - 'row "133 } 137 }" [ref=e985] [cursor=pointer]':
+                - cell "133" [ref=e986]
+                - 'cell "}" [ref=e987]':
+                  - generic [ref=e990]: "}"
+                - cell "137" [ref=e992]
+                - 'cell "}" [ref=e993]':
+                  - generic [ref=e996]: "}"
+              - row "134 138" [ref=e998] [cursor=pointer]:
+                - cell "134" [ref=e999]
+                - cell [ref=e1000]
+                - cell "138" [ref=e1003]
+                - cell [ref=e1004]

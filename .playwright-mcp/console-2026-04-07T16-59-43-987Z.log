@@ -1,0 +1,47 @@
+[     141ms] [ERROR] Failed to load resource: the server responded with a status of 400 (Bad Request) @ http://localhost:5568/api/revisions:0
+[     148ms] [LOG] Connected to file watch service @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[     156ms] [LOG] Connected to server heartbeat @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[     267ms] [ERROR] Failed to load resource: the server responded with a status of 404 (Not Found) @ http://localhost:5568/api/line-count/Package.swift?oldRef=stdin&newRef=stdin:0
+[     267ms] [ERROR] Failed to prefetch line count: Error: Failed to fetch line count: Not Found
+    at wx (http://localhost:5568/assets/index-BGPkswtu.js:79:291)
+    at async http://localhost:5568/assets/index-BGPkswtu.js:79:3262 @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[   24896ms] [ERROR] Failed to load resource: the server responded with a status of 404 (Not Found) @ http://localhost:5568/api/line-count/Sources%2FMCP%2FServer%2FServer.swift?oldRef=stdin&newRef=stdin:0
+[   24896ms] [ERROR] Failed to prefetch line count: Error: Failed to fetch line count: Not Found
+    at wx (http://localhost:5568/assets/index-BGPkswtu.js:79:291)
+    at async http://localhost:5568/assets/index-BGPkswtu.js:79:3262 @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  291522ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  291522ms] [ERROR] Failed to load resource: net::ERR_INCOMPLETE_CHUNKED_ENCODING @ http://localhost:5568/api/watch:0
+[  291522ms] [LOG] Server connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  291522ms] [ERROR] Failed to load resource: net::ERR_INCOMPLETE_CHUNKED_ENCODING @ http://localhost:5568/api/heartbeat:0
+[  294524ms] [LOG] Attempting to reconnect to file watch service (1/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  294525ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  294525ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
+[  297526ms] [LOG] Attempting to reconnect to file watch service (2/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  297527ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  297527ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
+[  300528ms] [LOG] Attempting to reconnect to file watch service (3/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  300530ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  300530ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
+[  303530ms] [LOG] Attempting to reconnect to file watch service (4/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  303532ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  303532ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
+[  306533ms] [LOG] Attempting to reconnect to file watch service (5/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  306535ms] [LOG] Connected to file watch service @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  386822ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  386822ms] [ERROR] Failed to load resource: net::ERR_INCOMPLETE_CHUNKED_ENCODING @ http://localhost:5568/api/watch:0
+[  389824ms] [LOG] Attempting to reconnect to file watch service (1/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  389825ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  389825ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
+[  392827ms] [LOG] Attempting to reconnect to file watch service (2/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  392828ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  392828ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
+[  395829ms] [LOG] Attempting to reconnect to file watch service (3/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  395830ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  395830ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
+[  398831ms] [LOG] Attempting to reconnect to file watch service (4/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  398832ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  398832ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
+[  401833ms] [LOG] Attempting to reconnect to file watch service (5/5)... @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  401834ms] [LOG] File watch connection lost @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  401834ms] [ERROR] Max reconnection attempts reached @ http://localhost:5568/assets/index-BGPkswtu.js:78
+[  401834ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_REFUSED @ http://localhost:5568/api/watch:0
