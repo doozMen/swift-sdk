@@ -1,4 +1,4 @@
-// swift-tools-version:6.1
+// swift-tools-version:6.3
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
@@ -6,12 +6,12 @@ import PackageDescription
 let package = Package(
     name: "mcp-swift-sdk",
     platforms: [
-        .macOS("13.0"),
-        .macCatalyst("16.0"),
-        .iOS("16.0"),
-        .watchOS("9.0"),
-        .tvOS("16.0"),
-        .visionOS("1.0"),
+        .macOS("26.0"),
+        .macCatalyst("26.0"),
+        .iOS("26.0"),
+        .watchOS("26.0"),
+        .tvOS("26.0"),
+        .visionOS("26.0"),
     ],
     products: [
         // Products define the executables and libraries a package produces, making them visible to other packages.
@@ -42,9 +42,7 @@ let package = Package(
                     name: "EventSource", package: "eventsource",
                     condition: .when(platforms: [.macOS, .iOS, .tvOS, .visionOS, .watchOS, .macCatalyst])),
             ],
-            swiftSettings: [
-                .enableUpcomingFeature("StrictConcurrency")
-            ]
+            swiftSettings: []
         ),
         .testTarget(
             name: "MCPTests",
