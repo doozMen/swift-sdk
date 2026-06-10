@@ -6,12 +6,16 @@ import PackageDescription
 let package = Package(
     name: "mcp-swift-sdk",
     platforms: [
-        .macOS("26.0"),
-        .macCatalyst("26.0"),
-        .iOS("26.0"),
-        .watchOS("26.0"),
-        .tvOS("26.0"),
-        .visionOS("26.0"),
+        // Floor lowered 26.0 → 2024-generation OSes (2026-06-10) so pre-Tahoe
+        // colony machines (imac-evelyne) can build. No API in this package needs
+        // 26.0 — verified by a clean build at this floor. Gate any future
+        // 26-only API with `if #available` instead of raising the floor.
+        .macOS("15.0"),
+        .macCatalyst("18.0"),
+        .iOS("18.0"),
+        .watchOS("11.0"),
+        .tvOS("18.0"),
+        .visionOS("2.0"),
     ],
     products: [
         // Products define the executables and libraries a package produces, making them visible to other packages.
