@@ -470,6 +470,66 @@ struct StatefulHTTPServerTransportTests {
         await transport.disconnect()
     }
 
+    @Test("Duplicate in-flight request id is rejected with 400 (crossed-response guard)")
+    func testDuplicateInFlightRequestIDRejected() async throws {
+        let transport = makeStatefulTransport()
+        let sessionID = try await initializeSession(transport: transport)
+
+        let requestID = "dup-test-1"
+
+        // First POST with this id: accepted, SSE stream opens.
+        let first = await transport.handleRequest(
+            makeStatefulPOSTRequest(
+                body: makeRequestBody(id: requestID, method: "tools/list"),
+                sessionID: sessionID
+            )
+        )
+        guard case .stream(let firstStream, _) = first else {
+            Issue.record("Expected .stream response for first request")
+            return
+        }
+        let firstChunksTask = Task {
+            var chunks: [Data] = []
+            for try await chunk in firstStream { chunks.append(chunk) }
+            return chunks
+        }
+
+        // Second POST reusing the SAME id while the first is in flight:
+        // must be rejected (spec: ids unique per session), NOT silently
+        // overwrite the first stream's registration.
+        let second = await transport.handleRequest(
+            makeStatefulPOSTRequest(
+                body: makeRequestBody(id: requestID, method: "tools/list"),
+                sessionID: sessionID
+            )
+        )
+        #expect(second.statusCode == 400)
+        if case .stream = second {
+            Issue.record("Duplicate id must not open a second stream")
+        }
+
+        // The FIRST stream must still receive its own response.
+        try await Task.sleep(for: .milliseconds(50))
+        try await transport.send(makeResponseBody(id: requestID))
+        let chunks = try await firstChunksTask.value
+        let allText = chunks.map { String(decoding: $0, as: UTF8.self) }.joined()
+        #expect(allText.contains(requestID))
+
+        // After the response closed the first exchange, the id is free again.
+        let third = await transport.handleRequest(
+            makeStatefulPOSTRequest(
+                body: makeRequestBody(id: requestID, method: "tools/list"),
+                sessionID: sessionID
+            )
+        )
+        guard case .stream = third else {
+            Issue.record("Expected .stream response once the id is no longer in flight")
+            return
+        }
+
+        await transport.disconnect()
+    }
+
     // MARK: - GET Stream
 
     @Test("GET returns standalone SSE stream")

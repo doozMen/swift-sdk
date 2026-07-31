@@ -282,6 +282,28 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
     }
 
     private func handleJSONRPCRequest(_ body: Data, requestID: String, request: HTTPRequest) -> HTTPResponse {
+        // JSON-RPC request ids MUST be unique within a session (MCP spec
+        // 2025-06-18, base protocol Requests: "The request ID MUST NOT have
+        // been previously used by the requestor within the same session").
+        // Silently overwriting the registered continuation on a colliding
+        // in-flight id routes the EARLIER request's response to the LATER
+        // request's SSE stream — crossed responses (observed live 2026-07-29:
+        // a list_reminders "nakami" call received the "morel" result).
+        // Fail closed instead. Stateless sibling: upstream #254 / PR #264.
+        guard requestSSEContinuations[requestID] == nil else {
+            logger.warning(
+                "Rejected duplicate in-flight JSON-RPC request id",
+                metadata: ["requestID": "\(requestID)"]
+            )
+            return .error(
+                statusCode: 400,
+                .invalidRequest(
+                    "Bad Request: request id \(requestID) is already in flight for this session; JSON-RPC request ids must be unique per session"
+                ),
+                sessionID: sessionID
+            )
+        }
+
         // Create SSE stream for this request
         let (sseStream, sseContinuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
         requestSSEContinuations[requestID] = sseContinuation
@@ -446,10 +468,15 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
             sseContinuation.yield(sseEvent.formatted())
         }
 
-        // Re-register the stream for future messages
+        // Re-register the stream for future messages. Finish any continuation
+        // still registered for this stream first — overwriting a live entry
+        // orphans an open HTTP response stream (it would hang until client
+        // timeout and never receive its events).
         if replay.streamID == standaloneStreamID {
+            standaloneSSEContinuation?.finish()
             standaloneSSEContinuation = sseContinuation
         } else {
+            requestSSEContinuations[replay.streamID]?.finish()
             requestSSEContinuations[replay.streamID] = sseContinuation
         }
 
