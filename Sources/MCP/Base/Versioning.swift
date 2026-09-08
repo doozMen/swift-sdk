@@ -1,30 +1,31 @@
-import Foundation
-
-/// The Model Context Protocol uses string-based version identifiers
-/// following the format YYYY-MM-DD, to indicate
-/// the last date backwards incompatible changes were made.
+/// The Model Context Protocol revision this package speaks.
 ///
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/
+/// Revisions are `YYYY-MM-DD` strings naming the last date backwards-incompatible
+/// changes were made. This package is **forward-only**: it speaks exactly one
+/// revision and refuses every other one rather than negotiating down. A silent
+/// downgrade is the antithesis of forward-only — it turns a clean protocol error
+/// into a client that appears to work while receiving a different wire format.
+///
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/
 public enum Version {
-    /// All protocol versions supported by this implementation, ordered from newest to oldest.
-    public static let supported: Set<String> = [
-        "2025-11-25",
-        "2025-06-18",
-        "2025-03-26",
-        "2024-11-05",
-    ]
+    /// The single protocol revision this implementation speaks.
+    public static let current = "2026-07-28"
 
-    /// The latest protocol version supported by this implementation.
-    public static let latest = supported.max()!
+    /// All protocol revisions supported by this implementation.
+    ///
+    /// Deliberately a one-element set: kept as a collection because
+    /// `server/discover`'s `supportedVersions` is an array on the wire, and because
+    /// the HTTP validators check membership rather than equality.
+    public static let supported: Set<String> = [current]
 
-    /// Negotiates the protocol version based on the client's request and server's capabilities.
-    /// - Parameter clientRequestedVersion: The protocol version requested by the client.
-    /// - Returns: The negotiated protocol version. If the client's requested version is supported,
-    ///            that version is returned. Otherwise, the server's latest supported version is returned.
-    static func negotiate(clientRequestedVersion: String) -> String {
-        if supported.contains(clientRequestedVersion) {
-            return clientRequestedVersion
-        }
-        return latest
+    /// The latest protocol revision supported by this implementation.
+    ///
+    /// Identical to ``current``; retained because it is the name consumers already
+    /// use when stamping a version onto an outgoing request.
+    public static let latest = current
+
+    /// Whether this implementation speaks `version`.
+    static func supports(_ version: String) -> Bool {
+        supported.contains(version)
     }
 }

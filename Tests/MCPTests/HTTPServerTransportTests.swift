@@ -3,1327 +3,644 @@ import Testing
 
 @testable import MCP
 
-// MARK: - Test Helpers
+/// The MCP 2026-07-28 HTTP server wire.
+///
+/// This file replaces a 1,329-line suite whose 44 tests were largely about
+/// `StatefulHTTPServerTransport`, `Mcp-Session-Id`, the standalone GET stream and
+/// `Last-Event-ID` replay — none of which exist in this revision. Those tests are
+/// DELETED rather than adapted: a session test kept alive by renaming its assertions
+/// would report green for a guarantee that is gone.
+///
+/// What is here instead is the set of behaviours this revision actually requires, and
+/// one that no revision requires but the colony fork exists for: refusing a colliding
+/// in-flight request id.
 
-private struct FixedSessionIDGenerator: SessionIDGenerator {
-    let sessionID: String
-    func generateSessionID() -> String { sessionID }
-}
+// MARK: - Helpers
 
-private func makeInitializeBody(id: String = "1") -> Data {
-    let json: [String: Any] = [
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "initialize",
-        "params": [
-            "protocolVersion": "2025-11-25",
-            "capabilities": [:] as [String: Any],
-            "clientInfo": ["name": "test", "version": "1.0"],
-        ] as [String: Any],
-    ]
+/// A well-formed 2.0 request body: `_meta` carries the protocol version and the
+/// client's capabilities, both REQUIRED now that there is no handshake to declare them.
+private func body(
+    id: Any? = 1,
+    method: String = "tools/list",
+    params extra: [String: Any] = [:],
+    protocolVersion: String = Version.current,
+    capabilities: [String: Any]? = [:]
+) -> Data {
+    var meta: [String: Any] = ["io.modelcontextprotocol/protocolVersion": protocolVersion]
+    if let capabilities {
+        meta["io.modelcontextprotocol/clientCapabilities"] = capabilities
+    }
+    var params: [String: Any] = extra
+    params["_meta"] = meta
+    var json: [String: Any] = ["jsonrpc": "2.0", "method": method, "params": params]
+    if let id { json["id"] = id }
     return try! JSONSerialization.data(withJSONObject: json)
 }
 
-private func makeNotificationBody(method: String = "notifications/initialized") -> Data {
-    let json: [String: Any] = ["jsonrpc": "2.0", "method": method]
-    return try! JSONSerialization.data(withJSONObject: json)
-}
-
-private func makeRequestBody(id: String = "2", method: String = "tools/list") -> Data {
-    let json: [String: Any] = [
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": [:] as [String: Any],
-    ]
-    return try! JSONSerialization.data(withJSONObject: json)
-}
-
-private func makeResponseBody(id: String = "2") -> Data {
-    let json: [String: Any] = [
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": ["tools": []] as [String: Any],
-    ]
-    return try! JSONSerialization.data(withJSONObject: json)
-}
-
-private func makeStatefulPOSTRequest(
-    body: Data,
-    sessionID: String? = nil,
-    authorization: String? = nil
+private func post(
+    _ data: Data,
+    method: String? = "tools/list",
+    name: String? = nil,
+    protocolVersion: String? = Version.current,
+    origin: String? = nil,
+    extra: [String: String] = [:]
 ) -> HTTPRequest {
     var headers: [String: String] = [
         "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
+        "Accept": "application/json",
     ]
-    if let sessionID {
-        headers["Mcp-Session-Id"] = sessionID
-    }
-    if let authorization {
-        headers[HTTPHeaderName.authorization] = authorization
-    }
-    return HTTPRequest(method: "POST", headers: headers, body: body)
+    if let protocolVersion { headers[HTTPHeaderName.protocolVersion] = protocolVersion }
+    if let method { headers[HTTPHeaderName.method] = method }
+    if let name { headers[HTTPHeaderName.name] = name }
+    if let origin { headers[HTTPHeaderName.origin] = origin }
+    headers.merge(extra) { _, new in new }
+    return HTTPRequest(method: "POST", headers: headers, body: data)
 }
 
-private func makeGETRequest(sessionID: String, lastEventID: String? = nil) -> HTTPRequest {
-    var headers: [String: String] = [
-        "Accept": "text/event-stream",
-        "Mcp-Session-Id": sessionID,
-    ]
-    if let lastEventID {
-        headers["Last-Event-ID"] = lastEventID
-    }
-    return HTTPRequest(method: "GET", headers: headers)
+/// A transport with a live `Server` behind it.
+///
+/// Needed by any test whose request is EXPECTED TO PASS validation. `handleRequest`
+/// parks on a continuation only `Server.send` can resume, so a transport with no
+/// server attached never answers an accepted request — it hangs. Refusals return
+/// synchronously, which is why a suite full of rejection tests can look healthy while
+/// the one "this is allowed through" test blocks forever.
+private func servedTransport() async throws -> (StatelessHTTPServerTransport, Server) {
+    let transport = StatelessHTTPServerTransport()
+    let server = Server(
+        name: "T", version: "1.0", capabilities: .init(tools: .init(listChanged: false)))
+    try await server.start(transport: transport)
+    await server.withMethodHandler(ListTools.self) { _ in .init(tools: []) }
+    return (transport, server)
 }
 
-private func makeDELETERequest(sessionID: String) -> HTTPRequest {
-    HTTPRequest(
-        method: "DELETE",
-        headers: ["Mcp-Session-Id": sessionID]
-    )
+/// The JSON-RPC error object of a response, if it carries one.
+private func errorObject(_ response: HTTPResponse) -> [String: Any]? {
+    guard let data = response.bodyData,
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    return json["error"] as? [String: Any]
 }
 
-private func makeStatelessPOSTRequest(body: Data) -> HTTPRequest {
-    HTTPRequest(
-        method: "POST",
-        headers: [
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        ],
-        body: body
-    )
+private func responseID(_ response: HTTPResponse) -> Any? {
+    guard let data = response.bodyData,
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    return json["id"]
 }
 
-private func makeStatefulTransport(
-    sessionIDGenerator: any SessionIDGenerator = UUIDSessionIDGenerator()
-) -> StatefulHTTPServerTransport {
-    StatefulHTTPServerTransport(
-        sessionIDGenerator: sessionIDGenerator,
-        validationPipeline: StandardValidationPipeline(validators: [])
-    )
-}
+// MARK: - Method surface
 
-private let authResourceMetadataURL =
-    URL(string: "https://mcp.example.com/.well-known/oauth-protected-resource/mcp")!
-private let authResourceIdentifier = URL(string: "https://mcp.example.com/mcp")!
-
-private func makeAuthenticatedStatefulTransport(
-    challengeScopes: Set<String>? = nil,
-    tokenValidator: @escaping BearerTokenValidator.TokenValidator
-) -> StatefulHTTPServerTransport {
-    let validator = BearerTokenValidator(
-        resourceMetadataURL: authResourceMetadataURL,
-        resourceIdentifier: authResourceIdentifier,
-        tokenValidator: tokenValidator,
-        challengeScopeProvider: { _, _ in challengeScopes }
-    )
-    return StatefulHTTPServerTransport(
-        validationPipeline: StandardValidationPipeline(validators: [
-            validator,
-            SessionValidator(),
-        ])
-    )
-}
-
-private func makeStatelessTransport() -> StatelessHTTPServerTransport {
-    StatelessHTTPServerTransport(
-        validationPipeline: StandardValidationPipeline(validators: [])
-    )
-}
-
-/// Drains an SSE stream, collecting raw SSE chunks.
-private actor ChunkCollector {
-    var chunks: [Data] = []
-    func append(_ data: Data) { chunks.append(data) }
-    func getChunks() -> [Data] { chunks }
-}
-
-private func drainSSEStream(
-    _ response: HTTPResponse,
-    maxChunks: Int = 10,
-    timeout: Duration = .seconds(2)
-) async -> [Data] {
-    guard case .stream(let stream, _) = response else { return [] }
-    let collector = ChunkCollector()
-    let task = Task {
-        for try await chunk in stream {
-            await collector.append(chunk)
-            if await collector.getChunks().count >= maxChunks { break }
-        }
-    }
-    // Wait for stream to finish or timeout
-    try? await Task.sleep(for: timeout)
-    task.cancel()
-    return await collector.getChunks()
-}
-
-/// Initializes a stateful transport session and returns the session ID.
-/// Spawns a background task to consume the receive stream and send the init response.
-private func initializeSession(
-    transport: StatefulHTTPServerTransport,
-    sessionID: String? = nil
-) async throws -> String {
-    try await transport.connect()
-
-    let initBody = makeInitializeBody()
-
-    // Background task: read the init request from receive() and send back a response
-    let respondTask = Task {
-        let stream = await transport.receive()
-        for try await data in stream {
-            // Check if this is the initialize request
-            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                let method = json["method"] as? String, method == "initialize",
-                let id = json["id"]
-            {
-                let idString: String
-                if let s = id as? String { idString = s }
-                else if let n = id as? Int { idString = String(n) }
-                else { continue }
-
-                let responseJSON: [String: Any] = [
-                    "jsonrpc": "2.0",
-                    "id": idString,
-                    "result": [
-                        "protocolVersion": "2025-11-25",
-                        "serverInfo": ["name": "test", "version": "1.0"],
-                        "capabilities": [:] as [String: Any],
-                    ] as [String: Any],
-                ]
-                let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
-                try await transport.send(responseData)
-                return
-            }
-        }
-    }
-
-    let response = await transport.handleRequest(
-        makeStatefulPOSTRequest(body: initBody)
-    )
-
-    // Extract session ID
-    guard let sid = response.headers[HTTPHeaderName.sessionID] else {
-        throw MCPError.internalError("No session ID in init response")
-    }
-
-    // Drain the SSE stream so the response task can complete
-    if case .stream(let stream, _) = response {
-        Task { for try await _ in stream {} }
-    }
-
-    // Wait for the respond task
-    try? await respondTask.value
-
-    return sid
-}
-
-// MARK: - StatefulHTTPServerTransport Tests
-
-@Suite("StatefulHTTPServerTransport Tests")
-struct StatefulHTTPServerTransportTests {
-
-    // MARK: - Lifecycle
-
-    @Test("Connect succeeds")
-    func testConnectSucceeds() async throws {
-        let transport = makeStatefulTransport()
+@Suite("MCP 2026-07-28 HTTP transport: method surface")
+struct HTTPTransportMethodSurfaceTests {
+    @Test("GET and DELETE are 405 — the GET stream and session teardown are gone")
+    func testNonPostIs405() async throws {
+        let transport = StatelessHTTPServerTransport()
         try await transport.connect()
-        await transport.disconnect()
-    }
 
-    @Test("Double connect throws")
-    func testDoubleConnectThrows() async throws {
-        let transport = makeStatefulTransport()
-        try await transport.connect()
-        do {
-            try await transport.connect()
-            Issue.record("Expected error on double connect")
-        } catch {
-            // Expected
+        for verb in ["GET", "DELETE", "PUT", "PATCH"] {
+            let response = await transport.handleRequest(HTTPRequest(method: verb, headers: [:]))
+            #expect(response.statusCode == 405, "\(verb) must be 405")
+            #expect(response.headers[HTTPHeaderName.allow] == "POST")
         }
         await transport.disconnect()
     }
 
-    @Test("Send after disconnect throws connectionClosed")
-    func testSendAfterDisconnectThrows() async throws {
-        let transport = makeStatefulTransport()
-        try await transport.connect()
-        await transport.disconnect()
-        do {
-            try await transport.send(Data("test".utf8))
-            Issue.record("Expected connectionClosed error")
-        } catch let error as MCPError {
-            #expect(error == .connectionClosed)
-        }
-    }
-
-    // MARK: - POST Initialize
-
-    @Test("Initialize creates session and returns SSE stream")
-    func testInitializeCreatesSession() async throws {
-        let transport = makeStatefulTransport(
-            sessionIDGenerator: FixedSessionIDGenerator(sessionID: "test-session-42")
-        )
+    @Test("A notification is 202 Accepted with no body")
+    func testNotificationIsAccepted() async throws {
+        let transport = StatelessHTTPServerTransport()
         try await transport.connect()
 
         let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: makeInitializeBody())
-        )
-
-        #expect(response.statusCode == 200)
-        #expect(response.headers[HTTPHeaderName.sessionID] == "test-session-42")
-
-        if case .stream = response {
-            // Expected
-        } else {
-            Issue.record("Expected .stream response, got \(response)")
-        }
-
-        // Drain stream
-        if case .stream(let stream, _) = response {
-            Task { for try await _ in stream {} }
-        }
-        await transport.disconnect()
-    }
-
-    @Test("Initialize with invalid session ID returns 500")
-    func testInitializeWithInvalidSessionIDReturns500() async throws {
-        // Control character \t is 0x09, outside valid range 0x21-0x7E
-        let transport = makeStatefulTransport(
-            sessionIDGenerator: FixedSessionIDGenerator(sessionID: "bad\tsession")
-        )
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: makeInitializeBody())
-        )
-
-        #expect(response.statusCode == 500)
-    }
-
-    @Test("Custom SessionIDGenerator is used")
-    func testCustomSessionIDGenerator() async throws {
-        let transport = makeStatefulTransport(
-            sessionIDGenerator: FixedSessionIDGenerator(sessionID: "custom-id-abc")
-        )
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: makeInitializeBody())
-        )
-
-        #expect(response.headers[HTTPHeaderName.sessionID] == "custom-id-abc")
-
-        if case .stream(let stream, _) = response {
-            Task { for try await _ in stream {} }
-        }
-        await transport.disconnect()
-    }
-
-    @Test("Default UUIDSessionIDGenerator produces valid session ID")
-    func testDefaultGeneratorProducesUUID() async throws {
-        let transport = makeStatefulTransport()
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: makeInitializeBody())
-        )
-
-        let sessionID = response.headers[HTTPHeaderName.sessionID]
-        #expect(sessionID != nil)
-        // UUID format: 8-4-4-4-12 hex chars
-        if let sid = sessionID {
-            #expect(sid.count == 36)
-            #expect(sid.contains("-"))
-        }
-
-        if case .stream(let stream, _) = response {
-            Task { for try await _ in stream {} }
-        }
-        await transport.disconnect()
-    }
-
-    // MARK: - POST Notification
-
-    @Test("Notification returns 202 Accepted")
-    func testNotificationReturns202() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeNotificationBody(),
-                sessionID: sessionID
-            )
-        )
-
+            post(
+                body(id: nil, method: "notifications/cancelled"),
+                method: "notifications/cancelled"))
         #expect(response.statusCode == 202)
+        #expect(response.bodyData == nil)
         await transport.disconnect()
     }
 
-    @Test("Notification yields to receive stream")
-    func testNotificationYieldsToReceive() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
+    @Test("A removed method is 404 + -32601, never served")
+    func testRemovedMethodsAre404() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
 
-        let notificationBody = makeNotificationBody(method: "notifications/test")
-
-        // Start receiving
-        let receiveTask = Task<Data?, any Error> {
-            let stream = await transport.receive()
-            for try await data in stream {
-                // Skip init request if still in stream
-                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                    let method = json["method"] as? String, method == "notifications/test"
-                {
-                    return data
-                }
-            }
-            return nil
-        }
-
-        // Small delay to let receive() start
-        try await Task.sleep(for: .milliseconds(50))
-
-        _ = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: notificationBody, sessionID: sessionID)
-        )
-
-        let received = try await receiveTask.value
-        #expect(received != nil)
-
-        await transport.disconnect()
-    }
-
-    // MARK: - POST Request/Response
-
-    @Test("POST request returns SSE stream")
-    func testRequestReturnsSSEStream() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeRequestBody(id: "req-1"),
-                sessionID: sessionID
-            )
-        )
-
-        #expect(response.statusCode == 200)
-        if case .stream = response {
-            // Expected
-        } else {
-            Issue.record("Expected .stream response")
-        }
-
-        if case .stream(let stream, _) = response {
-            Task { for try await _ in stream {} }
+        // `initialize` is the one that matters most: before this revision it returned
+        // 200 and negotiated a version, which is exactly the backward compatibility a
+        // forward-only server must stop offering.
+        for removed in [
+            "initialize", "ping", "logging/setLevel", "resources/subscribe",
+            "resources/unsubscribe",
+        ] {
+            let response = await transport.handleRequest(
+                post(body(method: removed), method: removed))
+            #expect(response.statusCode == 404, "\(removed) must be 404")
+            #expect(errorObject(response)?["code"] as? Int == -32601)
         }
         await transport.disconnect()
     }
 
-    @Test("Response is routed to matching request SSE stream")
-    func testResponseRoutedToRequestStream() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
+    @Test("An empty or unparseable body is a parse error, not a crash")
+    func testMalformedBodies() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
 
-        let requestID = "route-test-1"
+        let empty = await transport.handleRequest(
+            HTTPRequest(method: "POST", headers: ["Content-Type": "application/json"], body: Data()))
+        #expect(empty.statusCode == 400)
 
-        // POST a request
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeRequestBody(id: requestID, method: "tools/list"),
-                sessionID: sessionID
-            )
-        )
-
-        guard case .stream(let stream, _) = response else {
-            Issue.record("Expected .stream response")
-            return
-        }
-
-        // Collect SSE chunks in background
-        let collectTask = Task {
-            var chunks: [Data] = []
-            for try await chunk in stream {
-                chunks.append(chunk)
-            }
-            return chunks
-        }
-
-        // Give stream time to start
-        try await Task.sleep(for: .milliseconds(50))
-
-        // Consume the request from receive and send the response
-        let responseBody = makeResponseBody(id: requestID)
-        try await transport.send(responseBody)
-
-        // Collect all SSE chunks
-        let chunks = try await collectTask.value
-
-        // Should have at least one chunk containing the response data
-        let allText = chunks.map { String(decoding: $0, as: UTF8.self) }.joined()
-        #expect(allText.contains("data:"))
-        #expect(allText.contains(requestID))
-
-        await transport.disconnect()
-    }
-
-    @Test("Duplicate in-flight request id is rejected with 400 (crossed-response guard)")
-    func testDuplicateInFlightRequestIDRejected() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        let requestID = "dup-test-1"
-
-        // First POST with this id: accepted, SSE stream opens.
-        let first = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeRequestBody(id: requestID, method: "tools/list"),
-                sessionID: sessionID
-            )
-        )
-        guard case .stream(let firstStream, _) = first else {
-            Issue.record("Expected .stream response for first request")
-            return
-        }
-        let firstChunksTask = Task {
-            var chunks: [Data] = []
-            for try await chunk in firstStream { chunks.append(chunk) }
-            return chunks
-        }
-
-        // Second POST reusing the SAME id while the first is in flight:
-        // must be rejected (spec: ids unique per session), NOT silently
-        // overwrite the first stream's registration.
-        let second = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeRequestBody(id: requestID, method: "tools/list"),
-                sessionID: sessionID
-            )
-        )
-        #expect(second.statusCode == 400)
-        if case .stream = second {
-            Issue.record("Duplicate id must not open a second stream")
-        }
-
-        // The FIRST stream must still receive its own response.
-        try await Task.sleep(for: .milliseconds(50))
-        try await transport.send(makeResponseBody(id: requestID))
-        let chunks = try await firstChunksTask.value
-        let allText = chunks.map { String(decoding: $0, as: UTF8.self) }.joined()
-        #expect(allText.contains(requestID))
-
-        // After the response closed the first exchange, the id is free again.
-        let third = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeRequestBody(id: requestID, method: "tools/list"),
-                sessionID: sessionID
-            )
-        )
-        guard case .stream = third else {
-            Issue.record("Expected .stream response once the id is no longer in flight")
-            return
-        }
-
-        await transport.disconnect()
-    }
-
-    // MARK: - GET Stream
-
-    @Test("GET returns standalone SSE stream")
-    func testGetReturnsSSEStream() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        let response = await transport.handleRequest(
-            makeGETRequest(sessionID: sessionID)
-        )
-
-        #expect(response.statusCode == 200)
-        if case .stream = response {
-            // Expected
-        } else {
-            Issue.record("Expected .stream response for GET")
-        }
-
-        if case .stream(let stream, _) = response {
-            Task { for try await _ in stream {} }
-        }
-        await transport.disconnect()
-    }
-
-    @Test("Server-initiated message routed to GET stream")
-    func testServerMessageRoutedToGetStream() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        // Open GET stream
-        let getResponse = await transport.handleRequest(
-            makeGETRequest(sessionID: sessionID)
-        )
-
-        guard case .stream(let stream, _) = getResponse else {
-            Issue.record("Expected .stream response for GET")
-            return
-        }
-
-        // Collect chunks
-        let collectTask = Task {
-            var chunks: [Data] = []
-            for try await chunk in stream {
-                chunks.append(chunk)
-                // priming + message
-                if chunks.count >= 2 { break }
-            }
-            return chunks
-        }
-
-        try await Task.sleep(for: .milliseconds(50))
-
-        // Send a notification (server-initiated)
-        let notification: [String: Any] = [
-            "jsonrpc": "2.0",
-            "method": "notifications/test",
-            "params": [:] as [String: Any],
-        ]
-        let notifData = try JSONSerialization.data(withJSONObject: notification)
-        try await transport.send(notifData)
-
-        let chunks = try await collectTask.value
-        let allText = chunks.map { String(decoding: $0, as: UTF8.self) }.joined()
-        #expect(allText.contains("data:"))
-        // JSONSerialization may escape "/" as "\/" in some configurations
-        #expect(allText.contains("notifications/test") || allText.contains("notifications\\/test"))
-
-        await transport.disconnect()
-    }
-
-    @Test("Second GET returns 409 Conflict")
-    func testSecondGetReturns409() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        // First GET
-        let first = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
-        #expect(first.statusCode == 200)
-
-        // Second GET
-        let second = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
-        #expect(second.statusCode == 409)
-
-        if case .stream(let stream, _) = first {
-            Task { for try await _ in stream {} }
-        }
-        await transport.disconnect()
-    }
-
-    // MARK: - DELETE
-
-    @Test("DELETE terminates session")
-    func testDeleteTerminatesSession() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        let response = await transport.handleRequest(
-            makeDELETERequest(sessionID: sessionID)
-        )
-
-        #expect(response.statusCode == 200)
-    }
-
-    @Test("Requests after DELETE return 404")
-    func testRequestsAfterDeleteReturn404() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        // DELETE
-        _ = await transport.handleRequest(makeDELETERequest(sessionID: sessionID))
-
-        // POST after delete
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeRequestBody(),
-                sessionID: sessionID
-            )
-        )
-
-        #expect(response.statusCode == 404)
-    }
-
-    // MARK: - Terminated State
-
-    @Test("All methods return 404 when terminated")
-    func testAllMethodsReturn404WhenTerminated() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-        await transport.disconnect()
-
-        let post = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: makeRequestBody(), sessionID: sessionID)
-        )
-        #expect(post.statusCode == 404)
-
-        let get = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
-        #expect(get.statusCode == 404)
-
-        let delete = await transport.handleRequest(makeDELETERequest(sessionID: sessionID))
-        #expect(delete.statusCode == 404)
-    }
-
-    // MARK: - Error Cases
-
-    @Test("Unsupported method returns 405")
-    func testUnsupportedMethodReturns405() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        let response = await transport.handleRequest(
+        let garbage = await transport.handleRequest(
             HTTPRequest(
-                method: "PUT",
-                headers: ["Mcp-Session-Id": sessionID],
-                body: Data("test".utf8)
-            )
-        )
-
-        #expect(response.statusCode == 405)
-        await transport.disconnect()
-    }
-
-    @Test("Empty body returns 400")
-    func testEmptyBodyReturns400() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: Data(), sessionID: sessionID)
-        )
-
-        #expect(response.statusCode == 400)
-        await transport.disconnect()
-    }
-
-    @Test("Invalid JSON body returns 400")
-    func testInvalidJSONReturns400() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: Data("not json".utf8), sessionID: sessionID)
-        )
-
-        #expect(response.statusCode == 400)
-        await transport.disconnect()
-    }
-
-    // MARK: - OAuth Bearer Validation
-
-    @Test("Bearer auth validator returns 401 with challenge when authorization is missing")
-    func testBearerAuthValidatorMissingAuthorizationReturns401() async throws {
-        let transport = makeAuthenticatedStatefulTransport(
-            challengeScopes: ["files:read"]
-        ) { _, _, _ in
-            .valid(BearerTokenInfo())
-        }
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(body: makeInitializeBody())
-        )
-
-        #expect(response.statusCode == 401)
-        let challenge = response.headers[HTTPHeaderName.wwwAuthenticate]
-        #expect(challenge?.contains("Bearer ") == true)
-        #expect(
-            challenge?.contains("resource_metadata=\"\(authResourceMetadataURL.absoluteString)\"")
-                == true
-        )
-        #expect(challenge?.contains("scope=\"files:read\"") == true)
-
-        await transport.disconnect()
-    }
-
-    @Test("Bearer auth validator returns 400 when authorization header is malformed")
-    func testBearerAuthValidatorMalformedAuthorizationReturns400() async throws {
-        let transport = makeAuthenticatedStatefulTransport { _, _, _ in .valid(BearerTokenInfo()) }
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeInitializeBody(),
-                authorization: "Basic dGVzdA=="
-            )
-        )
-
-        #expect(response.statusCode == 400)
-        #expect(response.headers[HTTPHeaderName.wwwAuthenticate] == nil)
-
-        await transport.disconnect()
-    }
-
-    @Test("Bearer auth validator returns 401 invalid_token for rejected token")
-    func testBearerAuthValidatorInvalidTokenReturns401() async throws {
-        let transport = makeAuthenticatedStatefulTransport { _, _, _ in
-            .invalidToken(errorDescription: "Token expired")
-        }
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeInitializeBody(),
-                authorization: "Bearer expired-token"
-            )
-        )
-
-        #expect(response.statusCode == 401)
-        let challenge = response.headers[HTTPHeaderName.wwwAuthenticate]
-        #expect(challenge?.contains("error=\"invalid_token\"") == true)
-        #expect(challenge?.contains("error_description=\"Token expired\"") == true)
-        #expect(
-            challenge?.contains("resource_metadata=\"\(authResourceMetadataURL.absoluteString)\"")
-                == true
-        )
-
-        await transport.disconnect()
-    }
-
-    @Test("Bearer auth validator returns 403 insufficient_scope with scope challenge")
-    func testBearerAuthValidatorInsufficientScopeReturns403() async throws {
-        let transport = makeAuthenticatedStatefulTransport { token, _, context in
-            if context.isInitializationRequest, token == "init-token" {
-                return .valid(BearerTokenInfo())
-            }
-            if token == "read-only-token" {
-                return .insufficientScope(
-                    requiredScopes: ["files:read", "files:write"],
-                    errorDescription: "Additional file write permission required"
-                )
-            }
-            return .invalidToken(errorDescription: "Unknown token")
-        }
-        try await transport.connect()
-
-        let initResponse = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeInitializeBody(),
-                authorization: "Bearer init-token"
-            )
-        )
-        let sessionID = initResponse.headers[HTTPHeaderName.sessionID]
-        #expect(sessionID != nil)
-
-        guard let sessionID else {
-            await transport.disconnect()
-            return
-        }
-
-        let response = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeNotificationBody(),
-                sessionID: sessionID,
-                authorization: "Bearer read-only-token"
-            )
-        )
-
-        #expect(response.statusCode == 403)
-        let challenge = response.headers[HTTPHeaderName.wwwAuthenticate]
-        #expect(challenge?.contains("error=\"insufficient_scope\"") == true)
-        #expect(challenge?.contains("scope=\"files:read files:write\"") == true)
-        #expect(
-            challenge?.contains("resource_metadata=\"\(authResourceMetadataURL.absoluteString)\"")
-                == true
-        )
-        #expect(
-            challenge?.contains(
-                "error_description=\"Additional file write permission required\""
-            ) == true
-        )
-
-        await transport.disconnect()
-    }
-
-    // MARK: - Resumability
-
-    @Test("GET with Last-Event-ID replays stored events")
-    func testGetWithLastEventIDReplaysEvents() async throws {
-        let transport = makeStatefulTransport()
-        let sessionID = try await initializeSession(transport: transport)
-
-        // POST a request to create events in the store
-        let requestID = "resume-test"
-        let postResponse = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: makeRequestBody(id: requestID),
-                sessionID: sessionID
-            )
-        )
-
-        guard case .stream(let postStream, _) = postResponse else {
-            Issue.record("Expected .stream")
-            return
-        }
-
-        // Collect the priming event to get its ID
-        let eventIDHolder = ChunkCollector()
-        let collectTask = Task {
-            for try await chunk in postStream {
-                await eventIDHolder.append(chunk)
-                break  // Just get the first chunk (priming)
-            }
-        }
-
-        try await Task.sleep(for: .milliseconds(50))
-
-        // Send the response to create a stored event
-        try await transport.send(makeResponseBody(id: requestID))
-
-        try? await collectTask.value
-
-        // Parse event ID from the collected priming event
-        let collectedChunks = await eventIDHolder.getChunks()
-        let primingEventID: String? = collectedChunks.first.flatMap { chunk in
-            let text = String(decoding: chunk, as: UTF8.self)
-            guard let range = text.range(of: "id: ") else { return nil }
-            let afterID = text[range.upperBound...]
-            guard let newline = afterID.firstIndex(of: "\n") else { return nil }
-            return String(afterID[..<newline])
-        }
-
-        // Now try to resume with GET + Last-Event-ID
-        if let eventID = primingEventID {
-            let getResponse = await transport.handleRequest(
-                makeGETRequest(sessionID: sessionID, lastEventID: eventID)
-            )
-            // Should succeed (200) and replay events
-            #expect(getResponse.statusCode == 200)
-
-            if case .stream(let stream, _) = getResponse {
-                Task { for try await _ in stream {} }
-            }
-        }
-
+                method: "POST", headers: ["Content-Type": "application/json"],
+                body: Data("not json".utf8)))
+        #expect(garbage.statusCode == 400)
         await transport.disconnect()
     }
 }
 
-// MARK: - StatelessHTTPServerTransport Tests
+// MARK: - Request validation
 
-@Suite("StatelessHTTPServerTransport Tests")
-struct StatelessHTTPServerTransportTests {
-
-    // MARK: - Lifecycle
-
-    @Test("Connect succeeds")
-    func testConnectSucceeds() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-        await transport.disconnect()
-    }
-
-    @Test("Double connect throws")
-    func testDoubleConnectThrows() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-        do {
-            try await transport.connect()
-            Issue.record("Expected error on double connect")
-        } catch {
-            // Expected
-        }
-        await transport.disconnect()
-    }
-
-    @Test("Send after disconnect throws connectionClosed")
-    func testSendAfterDisconnectThrows() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-        await transport.disconnect()
-        do {
-            try await transport.send(Data("test".utf8))
-            Issue.record("Expected connectionClosed error")
-        } catch let error as MCPError {
-            #expect(error == .connectionClosed)
-        }
-    }
-
-    // MARK: - POST Request/Response
-
-    @Test("Request waits for response then returns JSON")
-    func testRequestWaitsForResponse() async throws {
-        let transport = makeStatelessTransport()
+@Suite("MCP 2026-07-28 HTTP transport: request validation")
+struct HTTPTransportValidationTests {
+    @Test("The protocol version header is required")
+    func testVersionHeaderRequired() async throws {
+        let transport = StatelessHTTPServerTransport()
         try await transport.connect()
 
-        let requestBody = makeRequestBody(id: "42", method: "tools/list")
-        let responseBody = makeResponseBody(id: "42")
-
-        // handleRequest blocks waiting for response
-        let handleTask = Task {
-            await transport.handleRequest(
-                makeStatelessPOSTRequest(body: requestBody)
-            )
-        }
-
-        // Give handleRequest time to register the waiter
-        try await Task.sleep(for: .milliseconds(50))
-
-        // Consume the request from receive and send the response
-        try await transport.send(responseBody)
-
-        let httpResponse = await handleTask.value
-        #expect(httpResponse.statusCode == 200)
-        #expect(httpResponse.bodyData == responseBody)
-        #expect(httpResponse.headers[HTTPHeaderName.contentType] == ContentType.json)
-
-        await transport.disconnect()
-    }
-
-    @Test("Notification returns 202 Accepted")
-    func testNotificationReturns202() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            makeStatelessPOSTRequest(body: makeNotificationBody())
-        )
-
-        #expect(response.statusCode == 202)
-        await transport.disconnect()
-    }
-
-    @Test("Notification yields to receive stream")
-    func testNotificationYieldsToReceive() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-
-        let notificationBody = makeNotificationBody(method: "notifications/test")
-
-        // Start receiving
-        let receiveTask = Task {
-            let stream = await transport.receive()
-            var iterator = stream.makeAsyncIterator()
-            return try await iterator.next()
-        }
-
-        try await Task.sleep(for: .milliseconds(50))
-
-        _ = await transport.handleRequest(
-            makeStatelessPOSTRequest(body: notificationBody)
-        )
-
-        let received = try await receiveTask.value
-        #expect(received == notificationBody)
-
-        await transport.disconnect()
-    }
-
-    // MARK: - Unsupported Methods
-
-    @Test("GET returns 405 Method Not Allowed")
-    func testGetReturns405() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            HTTPRequest(method: "GET", headers: ["Accept": "text/event-stream"])
-        )
-
-        #expect(response.statusCode == 405)
-        await transport.disconnect()
-    }
-
-    @Test("DELETE returns 405 Method Not Allowed")
-    func testDeleteReturns405() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            HTTPRequest(method: "DELETE")
-        )
-
-        #expect(response.statusCode == 405)
-        await transport.disconnect()
-    }
-
-    // MARK: - Error Cases
-
-    @Test("Empty body returns 400")
-    func testEmptyBodyReturns400() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-
-        let response = await transport.handleRequest(
-            makeStatelessPOSTRequest(body: Data())
-        )
-
+        let response = await transport.handleRequest(post(body(), protocolVersion: nil))
         #expect(response.statusCode == 400)
+        #expect(errorObject(response)?["code"] as? Int == -32020)
         await transport.disconnect()
     }
 
-    @Test("Invalid JSON body returns 400")
-    func testInvalidJSONReturns400() async throws {
-        let transport = makeStatelessTransport()
+    @Test("An unsupported version is -32022 and names what IS supported")
+    func testUnsupportedVersion() async throws {
+        let transport = StatelessHTTPServerTransport()
         try await transport.connect()
 
         let response = await transport.handleRequest(
-            makeStatelessPOSTRequest(body: Data("not json".utf8))
-        )
-
+            post(body(protocolVersion: "2025-11-25"), protocolVersion: "2025-11-25"))
         #expect(response.statusCode == 400)
+        let error = errorObject(response)
+        #expect(error?["code"] as? Int == -32022)
+        // `data.supported` is REQUIRED for this code: without it a client is told to
+        // retry but not what to retry with.
+        let data = error?["data"] as? [String: Any]
+        #expect(data?["supported"] as? [String] == ["2026-07-28"])
+        #expect(data?["requested"] as? String == "2025-11-25")
         await transport.disconnect()
     }
 
-    // MARK: - Terminated State
-
-    @Test("After disconnect returns 404")
-    func testAfterDisconnectReturns404() async throws {
-        let transport = makeStatelessTransport()
+    @Test("Header and _meta disagreeing on the version is -32020, NOT -32022")
+    func testVersionMismatchBeatsUnsupported() async throws {
+        let transport = StatelessHTTPServerTransport()
         try await transport.connect()
-        await transport.disconnect()
 
+        // Both values are individually plausible; the defect is that they differ. A
+        // caller told "-32022 unsupported" would retry with another version and never
+        // learn its header and body disagreed.
         let response = await transport.handleRequest(
-            makeStatelessPOSTRequest(body: makeRequestBody())
-        )
-
-        #expect(response.statusCode == 404)
-    }
-
-    @Test("Disconnect cancels waiting requests")
-    func testDisconnectCancelsWaitingRequests() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-
-        let requestBody = makeRequestBody(id: "cancel-test")
-
-        // Start a request that will block
-        let handleTask = Task {
-            await transport.handleRequest(
-                makeStatelessPOSTRequest(body: requestBody)
-            )
-        }
-
-        try await Task.sleep(for: .milliseconds(50))
-
-        // Disconnect while request is pending
-        await transport.disconnect()
-
-        let response = await handleTask.value
-        // Should return error (500 or similar) since waiter was cancelled
-        #expect(response.statusCode == 500)
-    }
-}
-
-// MARK: - HTTPContextProviding / Server.currentHandlerContext
-
-@Suite("Server.currentHandlerContext Tests")
-struct ServerHandlerContextTests {
-
-    // MARK: Stateful transport — HTTPContextProviding
-
-    @Test("Stateful: httpRequestContext returns in-flight request, cleared after response")
-    func testStatefulContextLifecycle() async throws {
-        let sessionID = "test-session"
-        let transport = makeStatefulTransport(
-            sessionIDGenerator: FixedSessionIDGenerator(sessionID: sessionID)
-        )
-        _ = try await initializeSession(transport: transport, sessionID: sessionID)
-
-        // POST a tools/list request with a distinctive Authorization header and path.
-        let body = makeRequestBody(id: "42", method: "tools/list")
-        let httpRequest = HTTPRequest(
-            method: "POST",
-            headers: [
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Mcp-Session-Id": sessionID,
-                "Authorization": "Bearer token-xyz",
-            ],
-            body: body,
-            path: "/mcp"
-        )
-        let response = await transport.handleRequest(httpRequest)
-        #expect(response.statusCode == 200)
-
-        // In-flight: context surfaces through the protocol lookup.
-        let inFlight = await transport.httpRequestContext(for: .string("42"))
-        #expect(inFlight != nil)
-        #expect(inFlight?.header("Authorization") == "Bearer token-xyz")
-        #expect(inFlight?.path == "/mcp")
-
-        // Drain the SSE stream in the background so the response routes cleanly.
-        if case .stream(let stream, _) = response {
-            Task { for try await _ in stream {} }
-        }
-
-        // Send the response — transport clears the context alongside the SSE map.
-        try await transport.send(makeResponseBody(id: "42"))
-        try await Task.sleep(for: .milliseconds(50))
-
-        let afterResponse = await transport.httpRequestContext(for: .string("42"))
-        #expect(afterResponse == nil)
-    }
-
-    @Test("Stateful: context cleared on session termination")
-    func testStatefulContextClearedOnTerminate() async throws {
-        let sessionID = "term-session"
-        let transport = makeStatefulTransport(
-            sessionIDGenerator: FixedSessionIDGenerator(sessionID: sessionID)
-        )
-        _ = try await initializeSession(transport: transport, sessionID: sessionID)
-
-        // Register an in-flight request to populate the context map.
-        let body = makeRequestBody(id: "7", method: "tools/list")
-        _ = await transport.handleRequest(
-            makeStatefulPOSTRequest(
-                body: body,
-                sessionID: sessionID,
-                authorization: "Bearer keep"
-            )
-        )
-        #expect(await transport.httpRequestContext(for: .string("7")) != nil)
-
-        // DELETE terminates the session.
-        _ = await transport.handleRequest(makeDELETERequest(sessionID: sessionID))
-
-        #expect(await transport.httpRequestContext(for: .string("7")) == nil)
-    }
-
-    // MARK: Stateless transport — HTTPContextProviding
-
-    @Test("Stateless: context available during handling, cleared after response")
-    func testStatelessContextLifecycle() async throws {
-        let transport = makeStatelessTransport()
-        try await transport.connect()
-
-        let httpRequest = HTTPRequest(
-            method: "POST",
-            headers: [
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": "Bearer stateless-token",
-            ],
-            body: makeRequestBody(id: "99", method: "tools/list"),
-            path: "/mcp"
-        )
-
-        // handleRequest blocks until a response is sent — run it concurrently.
-        let handleTask = Task { await transport.handleRequest(httpRequest) }
-
-        // Give the handler time to register its waiter (and store the context).
-        try await Task.sleep(for: .milliseconds(50))
-
-        let inFlight = await transport.httpRequestContext(for: .string("99"))
-        #expect(inFlight != nil)
-        #expect(inFlight?.header("Authorization") == "Bearer stateless-token")
-        #expect(inFlight?.path == "/mcp")
-
-        // Send the response to unblock the waiter.
-        try await transport.send(makeResponseBody(id: "99"))
-        _ = await handleTask.value
-
-        let afterResponse = await transport.httpRequestContext(for: .string("99"))
-        #expect(afterResponse == nil)
-
+            post(body(protocolVersion: Version.current), protocolVersion: "2025-11-25"))
+        #expect(response.statusCode == 400)
+        #expect(errorObject(response)?["code"] as? Int == -32020)
         await transport.disconnect()
     }
 
-    @Test("Stateless: unknown request id returns nil")
-    func testStatelessContextUnknownID() async throws {
-        let transport = makeStatelessTransport()
+    @Test("A missing _meta envelope is -32602, per key")
+    func testMetaEnvelopeRequired() async throws {
+        let transport = StatelessHTTPServerTransport()
         try await transport.connect()
-        let none = await transport.httpRequestContext(for: .string("does-not-exist"))
-        #expect(none == nil)
+
+        // No `_meta` at all.
+        let bare = try! JSONSerialization.data(
+            withJSONObject: [
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [:] as [String: Any],
+            ] as [String: Any])
+        let noMeta = await transport.handleRequest(post(bare))
+        #expect(noMeta.statusCode == 400)
+        #expect(errorObject(noMeta)?["code"] as? Int == -32602)
+
+        // Present, but missing the required capabilities declaration.
+        let noCaps = await transport.handleRequest(post(body(capabilities: nil)))
+        #expect(noCaps.statusCode == 400)
+        #expect(errorObject(noCaps)?["code"] as? Int == -32602)
         await transport.disconnect()
     }
 
-    // MARK: Server integration — end-to-end
+    @Test("Mcp-Method must be present and must mirror the body")
+    func testMethodMirror() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
 
-    @Test("Server handler reads HTTP context via Server.currentHandlerContext")
-    func testServerHandlerReadsHTTPContext() async throws {
-        actor Captured {
-            var auth: String?
-            var path: String?
-            var id: ID?
-            func record(auth: String?, path: String?, id: ID?) {
-                self.auth = auth
-                self.path = path
-                self.id = id
-            }
-        }
-        let captured = Captured()
+        let missing = await transport.handleRequest(post(body(), method: nil))
+        #expect(missing.statusCode == 400)
+        #expect(errorObject(missing)?["code"] as? Int == -32020)
 
-        let transport = makeStatelessTransport()
-        let server = Server(name: "TestServer", version: "1.0")
-
-        await server.withMethodHandler(CallTool.self) { _ in
-            let ctx = Server.currentHandlerContext
-            await captured.record(
-                auth: ctx?.httpContext?.header("Authorization"),
-                path: ctx?.httpContext?.path,
-                id: ctx?.id
-            )
-            return CallTool.Result(content: [.text(text: "ok", annotations: nil, _meta: nil)])
-        }
-
-        try await server.start(transport: transport)
-        defer { Task { await server.stop() } }
-
-        let body = try JSONSerialization.data(withJSONObject: [
-            "jsonrpc": "2.0",
-            "id": "call-1",
-            "method": "tools/call",
-            "params": ["name": "whoami"] as [String: Any],
-        ])
-        let httpRequest = HTTPRequest(
-            method: "POST",
-            headers: [
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": "Bearer server-integration-token",
-            ],
-            body: body,
-            path: "/mcp"
-        )
-
-        let httpResponse = await transport.handleRequest(httpRequest)
-        #expect(httpResponse.statusCode == 200)
-
-        #expect(await captured.auth == "Bearer server-integration-token")
-        #expect(await captured.path == "/mcp")
-        #expect(await captured.id == .string("call-1"))
+        let wrong = await transport.handleRequest(post(body(), method: "prompts/list"))
+        #expect(wrong.statusCode == 400)
+        #expect(errorObject(wrong)?["code"] as? Int == -32020)
+        await transport.disconnect()
     }
 
-    @Test("Non-HTTP transport yields nil httpContext")
-    func testNonHTTPTransportNilContext() async throws {
-        actor Captured {
-            var httpContext: HTTPRequest?
-            var sawDispatch = false
-            func set(_ v: HTTPRequest?) { httpContext = v; sawDispatch = true }
-        }
-        let captured = Captured()
+    @Test("Mcp-Name must mirror the subject, and is required where the method has one")
+    func testNameMirror() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
 
-        let transport = MockTransport()
-        let server = Server(name: "TestServer", version: "1.0")
+        let call = body(method: "tools/call", params: ["name": "add"])
 
-        // Start first — `start` calls registerDefaultHandlers which would otherwise
-        // clobber our override.
-        try await server.start(transport: transport)
+        let missing = await transport.handleRequest(post(call, method: "tools/call"))
+        #expect(missing.statusCode == 400)
+        #expect(errorObject(missing)?["code"] as? Int == -32020)
 
-        // Override the Ping handler so we can observe the task-local during dispatch.
-        await server.withMethodHandler(Ping.self) { _ in
-            await captured.set(Server.currentHandlerContext?.httpContext)
-            return Empty()
-        }
+        let wrong = await transport.handleRequest(
+            post(call, method: "tools/call", name: "subtract"))
+        #expect(wrong.statusCode == 400)
+        #expect(errorObject(wrong)?["code"] as? Int == -32020)
+        await transport.disconnect()
+    }
 
-        try await transport.queue(request: Ping.request(.init()))
+    @Test("A non-ASCII subject travels base64-encoded and compares equal once decoded")
+    func testNameSentinelDecoding() async throws {
+        // A tool name may legitimately contain characters that cannot go in an HTTP
+        // header value at all, which is what the sentinel exists for. Without decoding
+        // before comparison, every such tool would be unreachable.
+        let toolName = "café_lookup"
+        let encoded = MCP20.encodeHeaderValue(toolName)
+        #expect(encoded.hasPrefix("=?base64?"))
+        #expect(MCP20.decodeHeaderValue(encoded) == toolName)
 
-        // Wait for dispatch.
-        try await Task.sleep(for: .milliseconds(100))
+        // An ASCII-safe name is sent literally rather than needlessly wrapped.
+        #expect(MCP20.encodeHeaderValue("add") == "add")
+        // An undecodable sentinel is returned verbatim, so it FAILS the mirror check
+        // rather than being quietly accepted.
+        #expect(MCP20.decodeHeaderValue("=?base64?!!!not-base64!!!?=") == "=?base64?!!!not-base64!!!?=")
+    }
 
-        #expect(await captured.sawDispatch == true)
-        #expect(await captured.httpContext == nil)
+    @Test("An invalid Origin is 403; an ABSENT Origin is allowed")
+    func testOriginValidation() async throws {
+        // A live server, because the second half of this test asserts a request is
+        // SERVED rather than refused, and only a server can answer one.
+        let (transport, server) = try await servedTransport()
+
+        let evil = await transport.handleRequest(post(body(), origin: "http://evil.example"))
+        #expect(evil.statusCode == 403)
+
+        // The spec conditions the rejection on "present and invalid". Rejecting an
+        // ABSENT Origin would break every non-browser client, which never sends one —
+        // so this must be a 200, not merely "not a 403".
+        let absent = await transport.handleRequest(post(body(), origin: nil))
+        #expect(absent.statusCode == 200)
+
+        // Loopback is explicitly allowed so a local connector never breaks.
+        let local = await transport.handleRequest(post(body(), origin: "http://localhost:3000"))
+        #expect(local.statusCode == 200)
 
         await server.stop()
+    }
+
+    @Test("Every refusal echoes the request id — `null` is not correlatable")
+    func testErrorsEchoRequestID() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
+
+        // A numeric id must come back as a number, and a string id as a string:
+        // `RequestId` is `string | integer` on the wire, and a client matching on it
+        // will not match "7" against 7.
+        let numeric = await transport.handleRequest(post(body(id: 7), method: nil))
+        #expect(responseID(numeric) as? Int == 7)
+
+        let string = await transport.handleRequest(post(body(id: "abc"), method: nil))
+        #expect(responseID(string) as? String == "abc")
         await transport.disconnect()
+    }
+}
+
+// MARK: - The guard this fork exists for
+
+@Suite("MCP 2026-07-28 HTTP transport: colliding in-flight ids")
+struct HTTPTransportCollisionTests {
+    /// Renamed and re-pointed from "…rejected with 400": the guard moved from the
+    /// deleted stateful transport to this one, and the status is now **409 Conflict**,
+    /// matching upstream PR #267. One hub must not answer identical client behaviour
+    /// two different ways.
+    @Test("A second request reusing an in-flight id is refused with 409")
+    func testDuplicateInFlightIDRejected() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
+
+        // Park the first exchange without answering it, so the id stays in flight.
+        let first = Task { await transport.handleRequest(post(body(id: 7))) }
+        // Let the first request register its waiter before the second arrives.
+        try await Task.sleep(for: .milliseconds(50))
+
+        let second = await transport.handleRequest(post(body(id: 7)))
+        #expect(second.statusCode == 409)
+        let error = errorObject(second)
+        #expect(error?["code"] as? Int == -32600)
+        // The refusal must be correlatable: this is the exchange the client has to
+        // retry under a different id.
+        #expect(responseID(second) as? Int == 7)
+
+        first.cancel()
+        await transport.disconnect()
+    }
+
+    /// Why the guard is not merely tidiness.
+    ///
+    /// `httpRequestContexts` is keyed on the same client-chosen id, and a handler reads
+    /// it through `Server.currentHandlerContext`. Without the guard, a colliding id
+    /// overwrites the entry and one caller's handler reads ANOTHER caller's HTTP
+    /// request — including its `Authorization` header.
+    @Test("The HTTP context of an in-flight request is never overwritten by a collision")
+    func testHTTPContextNotOverwritten() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
+
+        let first = Task {
+            await transport.handleRequest(
+                post(body(id: 7), extra: [HTTPHeaderName.authorization: "Bearer alice-token"]))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        let context = await transport.httpRequestContext(for: .number(7))
+        #expect(context?.header(HTTPHeaderName.authorization) == "Bearer alice-token")
+
+        _ = await transport.handleRequest(
+            post(body(id: 7), extra: [HTTPHeaderName.authorization: "Bearer bob-token"]))
+
+        // Still alice's. If this ever reads bob's token, the guard has regressed and
+        // the leak is live.
+        let after = await transport.httpRequestContext(for: .number(7))
+        #expect(after?.header(HTTPHeaderName.authorization) == "Bearer alice-token")
+
+        first.cancel()
+        await transport.disconnect()
+    }
+
+    @Test("An id is reusable once its exchange has completed")
+    func testIDReusableAfterCompletion() async throws {
+        // The guard is about CONCURRENT reuse. Sequential reuse is ordinary — most
+        // clients start their id sequence at 1 on every connection — and refusing it
+        // would break them.
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(
+            name: "T", version: "1.0", capabilities: .init(tools: .init(listChanged: false)))
+        try await server.start(transport: transport)
+        await server.withMethodHandler(ListTools.self) { _ in .init(tools: []) }
+
+        let first = await transport.handleRequest(post(body(id: 1)))
+        #expect(first.statusCode == 200)
+        let second = await transport.handleRequest(post(body(id: 1)))
+        #expect(second.statusCode == 200)
+
+        await server.stop()
+    }
+}
+
+// MARK: - Result envelope
+
+@Suite("MCP 2026-07-28 HTTP transport: result envelope")
+struct HTTPTransportResultEnvelopeTests {
+    @Test("Every result is stamped with resultType; list results also get cache fields")
+    func testResultStamping() async throws {
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(
+            name: "T", version: "1.0",
+            capabilities: .init(tools: .init(listChanged: false)))
+        try await server.start(transport: transport)
+        await server.withMethodHandler(ListTools.self) { _ in .init(tools: []) }
+
+        let response = await transport.handleRequest(post(body(id: 1)))
+        #expect(response.statusCode == 200)
+        let json =
+            try JSONSerialization.jsonObject(with: response.bodyData!) as? [String: Any]
+        let result = json?["result"] as? [String: Any]
+
+        #expect(result?["resultType"] as? String == "complete")
+        // `tools/list` is one of the six SEP-2549 cacheable operations, so both cache
+        // fields are REQUIRED on it.
+        #expect(result?["ttlMs"] as? Int == 0)
+        #expect(result?["cacheScope"] as? String == "private")
+        // serverInfo is a SHOULD on every response.
+        let meta = result?["_meta"] as? [String: Any]
+        let serverInfo = meta?["io.modelcontextprotocol/serverInfo"] as? [String: Any]
+        #expect(serverInfo?["name"] as? String == "T")
+
+        await server.stop()
+    }
+
+    @Test("tools/call gets resultType but NOT the cache fields")
+    func testNonCacheableResultIsNotStampedWithCacheFields() async throws {
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(
+            name: "T", version: "1.0", capabilities: .init(tools: .init(listChanged: false)))
+        try await server.start(transport: transport)
+        await server.withMethodHandler(CallTool.self) { _ in
+            .init(content: [.text(text: "ok", annotations: nil, _meta: nil)], isError: false)
+        }
+
+        let response = await transport.handleRequest(
+            post(
+                body(id: 1, method: "tools/call", params: ["name": "add"]),
+                method: "tools/call", name: "add"))
+        let json =
+            try JSONSerialization.jsonObject(with: response.bodyData!) as? [String: Any]
+        let result = json?["result"] as? [String: Any]
+
+        #expect(result?["resultType"] as? String == "complete")
+        // Stamping these here would emit fields the schema does not define for
+        // CallToolResult — a wire-schema failure, not a harmless extra.
+        #expect(result?["ttlMs"] == nil)
+        #expect(result?["cacheScope"] == nil)
+
+        await server.stop()
+    }
+
+    @Test("A handler's cache hint reaches the wire")
+    func testCacheHintFromHandler() async throws {
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(
+            name: "T", version: "1.0", capabilities: .init(tools: .init(listChanged: false)))
+        try await server.start(transport: transport)
+        await server.withMethodHandler(ListTools.self) { _ in
+            Server.currentHandlerContext?.cache.set(.shared(ttlMs: 60_000))
+            return .init(tools: [])
+        }
+
+        let response = await transport.handleRequest(post(body(id: 1)))
+        let json =
+            try JSONSerialization.jsonObject(with: response.bodyData!) as? [String: Any]
+        let result = json?["result"] as? [String: Any]
+        #expect(result?["ttlMs"] as? Int == 60_000)
+        #expect(result?["cacheScope"] as? String == "public")
+
+        await server.stop()
+    }
+
+    @Test("A negative TTL is clamped rather than emitted")
+    func testNegativeTTLClamped() {
+        // The schema constrains ttlMs to a non-negative integer, and a caller passing
+        // -1 means "don't cache", not "crash" or "emit an invalid value".
+        #expect(CacheHint(ttlMs: -1).ttlMs == 0)
+        #expect(CacheHint.uncacheable.ttlMs == 0)
+        #expect(CacheHint.uncacheable.cacheScope == .private)
+    }
+
+    @Test("resultType decodes back — an emit-only implementation is write-only")
+    func testResultTypeIsDecodable() throws {
+        // The failure this guards against is silent: a keyed container ignores unknown
+        // keys, so without a `resultType` property an `input_required` result decodes
+        // as a valid COMPLETE result with empty content — no throw, no log.
+        let wire = Data(
+            """
+            {"content":[],"resultType":"input_required"}
+            """.utf8)
+        let decoded = try JSONDecoder().decode(CallTool.Result.self, from: wire)
+        #expect(decoded.resultType == .inputRequired)
+
+        // A result from a peer that omits it is treated as `complete`.
+        let legacy = Data("""
+            {"content":[]}
+            """.utf8)
+        #expect(try JSONDecoder().decode(CallTool.Result.self, from: legacy).resultType == .complete)
+    }
+
+    @Test("input_required is the wire spelling, not the Swift case name")
+    func testResultTypeRawValue() {
+        // A derived rawValue would be "inputRequired", which fails to decode against a
+        // conformant peer and then falls back to `.complete` and mis-parses the body.
+        #expect(ResultType.inputRequired.rawValue == "input_required")
+        #expect(ResultType.complete.rawValue == "complete")
+    }
+}
+
+// MARK: - Dispatch gating
+
+@Suite("MCP 2026-07-28 HTTP transport: dispatch gating")
+struct HTTPTransportDispatchTests {
+    @Test("An unknown method is 404, not a 200 carrying an error")
+    func testUnknownMethodIs404() async throws {
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(name: "T", version: "1.0")
+        try await server.start(transport: transport)
+
+        let response = await transport.handleRequest(
+            post(body(id: 1, method: "nonsense/method"), method: "nonsense/method"))
+        #expect(response.statusCode == 404)
+        #expect(errorObject(response)?["code"] as? Int == -32601)
+
+        await server.stop()
+    }
+
+    @Test("A method whose capability was not advertised is 404 + -32601")
+    func testUndeclaredCapabilityIs404() async throws {
+        // This is what keeps `server/discover` honest: advertised capabilities and
+        // dispatched methods are read from the same value, so they cannot drift apart.
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(name: "T", version: "1.0", capabilities: .init())
+        try await server.start(transport: transport)
+        await server.withMethodHandler(ListTools.self) { _ in .init(tools: []) }
+
+        let response = await transport.handleRequest(post(body(id: 1)))
+        #expect(response.statusCode == 404)
+        #expect(errorObject(response)?["code"] as? Int == -32601)
+
+        await server.stop()
+    }
+
+    @Test("server/discover reports the supported revision and the real capabilities")
+    func testDiscover() async throws {
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(
+            name: "T", version: "1.0", instructions: "hello",
+            capabilities: .init(tools: .init(listChanged: true)))
+        try await server.start(transport: transport)
+
+        let response = await transport.handleRequest(
+            post(body(id: 1, method: "server/discover"), method: "server/discover"))
+        #expect(response.statusCode == 200)
+        let json =
+            try JSONSerialization.jsonObject(with: response.bodyData!) as? [String: Any]
+        let result = json?["result"] as? [String: Any]
+
+        #expect(result?["supportedVersions"] as? [String] == ["2026-07-28"])
+        #expect(result?["resultType"] as? String == "complete")
+        #expect(result?["ttlMs"] as? Int != nil)
+        #expect(result?["cacheScope"] as? String != nil)
+        let capabilities = result?["capabilities"] as? [String: Any]
+        #expect(capabilities?["tools"] != nil)
+        #expect(capabilities?["prompts"] == nil)
+
+        await server.stop()
+    }
+
+    @Test("A sent Mcp-Session-Id is ignored and never echoed")
+    func testSessionHeaderIgnored() async throws {
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(
+            name: "T", version: "1.0", capabilities: .init(tools: .init(listChanged: false)))
+        try await server.start(transport: transport)
+        await server.withMethodHandler(ListTools.self) { _ in .init(tools: []) }
+
+        let response = await transport.handleRequest(
+            post(body(id: 1), extra: ["Mcp-Session-Id": "leftover-from-2025"]))
+        #expect(response.statusCode == 200)
+        // Echoing it would tell a legacy client its session was accepted.
+        #expect(response.headers["Mcp-Session-Id"] == nil)
+        #expect(response.headers["MCP-Session-Id"] == nil)
+
+        await server.stop()
+    }
+}
+
+// MARK: - Subscriptions
+
+@Suite("MCP 2026-07-28 HTTP transport: subscriptions/listen")
+struct HTTPTransportSubscriptionTests
+{
+    @Test("A listen request gets an SSE response with buffering disabled")
+    func testListenOpensStream() async throws {
+        let transport = StatelessHTTPServerTransport()
+        let server = Server(
+            name: "T", version: "1.0",
+            capabilities: .init(tools: .init(listChanged: true)))
+        try await server.start(transport: transport)
+
+        let response = await transport.handleRequest(
+            post(
+                body(
+                    id: 1, method: "subscriptions/listen",
+                    params: ["notifications": ["toolsListChanged": true]]),
+                method: "subscriptions/listen"))
+
+        guard case .stream = response else {
+            #expect(Bool(false), "subscriptions/listen must answer with a stream")
+            return
+        }
+        #expect(response.headers[HTTPHeaderName.contentType] == "text/event-stream")
+        // Reverse proxies buffer by default, which would deliver a live notification
+        // stream all at once at the end.
+        #expect(response.headers[HTTPHeaderName.accelBuffering] == "no")
+
+        await server.stop()
+    }
+
+    @Test("A filter admits only what it asked for, narrowed to what the server supports")
+    func testFilterHonouring() {
+        let asked = SubscriptionsListen.Filter(
+            toolsListChanged: true, promptsListChanged: true, resourcesListChanged: true)
+
+        // A server with no prompts omits promptsListChanged from the acknowledgement
+        // rather than failing the request.
+        let honoured = asked.honoured(
+            given: .init(resources: .init(listChanged: false), tools: .init(listChanged: true)))
+        #expect(honoured.toolsListChanged == true)
+        #expect(honoured.promptsListChanged == nil)
+        #expect(honoured.resourcesListChanged == nil)
+
+        #expect(honoured.admits(notification: ToolListChangedNotification.name))
+        #expect(!honoured.admits(notification: PromptListChangedNotification.name))
+        // A type nobody can subscribe to is never carried on a listen stream.
+        #expect(!honoured.admits(notification: LogMessageNotification.name))
     }
 }

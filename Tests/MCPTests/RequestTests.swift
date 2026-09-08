@@ -81,45 +81,58 @@ struct RequestTests {
     func testNotRequiredParametersRequestDecodingWithParams() throws {
         // Test decoding when params field is present
         let jsonString = """
-            {"jsonrpc":"2.0","id":1,"method":"ping","params":{}}
+            {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}
             """
         let data = jsonString.data(using: .utf8)!
 
         let decoder = JSONDecoder()
-        let decoded = try decoder.decode(Request<Ping>.self, from: data)
+        let decoded = try decoder.decode(Request<Discover>.self, from: data)
 
         #expect(decoded.id == 1)
-        #expect(decoded.method == Ping.name)
+        #expect(decoded.method == Discover.name)
     }
 
-    @Test("NotRequired parameters request decoding - without params")
-    func testNotRequiredParametersRequestDecodingWithoutParams() throws {
-        // Test decoding when params field is missing
-        let jsonString = """
-            {"jsonrpc":"2.0","id":1,"method":"ping"}
-            """
-        let data = jsonString.data(using: .utf8)!
-
+    /// Inverted, deliberately.
+    ///
+    /// This asserted that a `NotRequired`-parameters method decodes with `params`
+    /// absent — true of `ping`, which it used to test. `DiscoverRequest` in
+    /// 2026-07-28 lists `params` as REQUIRED even though it carries no arguments of
+    /// its own, because `_meta` lives there. So an absent `params` is now a decode
+    /// failure, and that is the property worth pinning.
+    @Test("server/discover requires params to be PRESENT, even though it is empty")
+    func testDiscoverRequiresParamsToBePresent() throws {
         let decoder = JSONDecoder()
-        let decoded = try decoder.decode(Request<Ping>.self, from: data)
 
+        // No `params` at all.
+        let absent = """
+            {"jsonrpc":"2.0","id":1,"method":"server/discover"}
+            """
+        #expect(throws: DecodingError.self) {
+            _ = try decoder.decode(Request<Discover>.self, from: absent.data(using: .utf8)!)
+        }
+
+        // `params: {}` is the correct minimum — empty, but present.
+        let empty = """
+            {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}
+            """
+        let decoded = try decoder.decode(Request<Discover>.self, from: empty.data(using: .utf8)!)
         #expect(decoded.id == 1)
-        #expect(decoded.method == Ping.name)
+        #expect(decoded.method == Discover.name)
     }
 
     @Test("NotRequired parameters request decoding - with null params")
     func testNotRequiredParametersRequestDecodingWithNullParams() throws {
         // Test decoding when params field is null
         let jsonString = """
-            {"jsonrpc":"2.0","id":1,"method":"ping","params":null}
+            {"jsonrpc":"2.0","id":1,"method":"server/discover","params":null}
             """
         let data = jsonString.data(using: .utf8)!
 
         let decoder = JSONDecoder()
-        let decoded = try decoder.decode(Request<Ping>.self, from: data)
+        let decoded = try decoder.decode(Request<Discover>.self, from: data)
 
         #expect(decoded.id == 1)
-        #expect(decoded.method == Ping.name)
+        #expect(decoded.method == Discover.name)
     }
 
     @Test("Required parameters request decoding - missing params")
@@ -176,34 +189,39 @@ struct RequestTests {
         #expect(decoded.method == EmptyMethod.name)
     }
 
-    @Test("Initialize request decoding - requires params")
-    func testInitializeRequestDecodingRequiresParams() throws {
-        // Test missing params field
-        let missingParams = """
-            {"jsonrpc":"2.0","id":"test-id","method":"initialize"}
-            """
+    /// Retargeted from `initialize`, which this revision removed.
+    ///
+    /// The property is what mattered, not the method: a request type with genuinely
+    /// required parameters must REJECT a missing or null `params` rather than
+    /// substituting defaults, because a server that defaults them would act on
+    /// arguments the caller never sent.
+    @Test("A method with required params rejects missing and null params")
+    func testRequiredParamsRejectMissingAndNull() throws {
         let decoder = JSONDecoder()
+
+        let missingParams = """
+            {"jsonrpc":"2.0","id":"test-id","method":"tools/call"}
+            """
         #expect(throws: DecodingError.self) {
             _ = try decoder.decode(
-                Request<Initialize>.self, from: missingParams.data(using: .utf8)!)
+                Request<CallTool>.self, from: missingParams.data(using: .utf8)!)
         }
 
-        // Test null params
         let nullParams = """
-            {"jsonrpc":"2.0","id":"test-id","method":"initialize","params":null}
+            {"jsonrpc":"2.0","id":"test-id","method":"tools/call","params":null}
             """
         #expect(throws: DecodingError.self) {
-            _ = try decoder.decode(Request<Initialize>.self, from: nullParams.data(using: .utf8)!)
+            _ = try decoder.decode(Request<CallTool>.self, from: nullParams.data(using: .utf8)!)
         }
 
-        // Verify that empty object params works (since fields have defaults)
+        // `server/discover` is the mirror case the schema calls out: `params` MUST be
+        // present but carries no fields of its own, so `{}` must decode cleanly.
         let emptyParams = """
-            {"jsonrpc":"2.0","id":"test-id","method":"initialize","params":{}}
+            {"jsonrpc":"2.0","id":"test-id","method":"server/discover","params":{}}
             """
         let decoded = try decoder.decode(
-            Request<Initialize>.self, from: emptyParams.data(using: .utf8)!)
-        #expect(decoded.params.protocolVersion == Version.latest)
-        #expect(decoded.params.clientInfo.name == "unknown")
+            Request<Discover>.self, from: emptyParams.data(using: .utf8)!)
+        #expect(decoded.method == Discover.name)
     }
 
     @Test("Invalid parameters request decoding")
@@ -265,7 +283,7 @@ struct RequestTests {
     func testAnyRequestParametersRequestDecodingWithoutParams() throws {
         // Test decoding when params field is missing
         let jsonString = """
-            {"jsonrpc":"2.0","id":1,"method":"ping"}
+            {"jsonrpc":"2.0","id":1,"method":"server/discover"}
             """
         let data = jsonString.data(using: .utf8)!
 
@@ -273,36 +291,36 @@ struct RequestTests {
         let decoded = try decoder.decode(AnyRequest.self, from: data)
 
         #expect(decoded.id == 1)
-        #expect(decoded.method == Ping.name)
+        #expect(decoded.method == Discover.name)
     }
 
     @Test("AnyRequest parameters request decoding - with null params")
     func testAnyRequestParametersRequestDecodingWithNullParams() throws {
         // Test decoding when params field is null
         let jsonString = """
-            {"jsonrpc":"2.0","id":1,"method":"ping","params":null}
+            {"jsonrpc":"2.0","id":1,"method":"server/discover","params":null}
             """
         let data = jsonString.data(using: .utf8)!
 
         let decoder = JSONDecoder()
-        let decoded = try decoder.decode(Request<Ping>.self, from: data)
+        let decoded = try decoder.decode(Request<Discover>.self, from: data)
 
         #expect(decoded.id == 1)
-        #expect(decoded.method == Ping.name)
+        #expect(decoded.method == Discover.name)
     }
     
     @Test("AnyRequest parameters request decoding - with empty params")
     func testAnyRequestParametersRequestDecodingWithEmptyParams() throws {
         // Test decoding when params field is null
         let jsonString = """
-            {"jsonrpc":"2.0","id":1,"method":"ping","params":{}}
+            {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}
             """
         let data = jsonString.data(using: .utf8)!
 
         let decoder = JSONDecoder()
-        let decoded = try decoder.decode(Request<Ping>.self, from: data)
+        let decoded = try decoder.decode(Request<Discover>.self, from: data)
 
         #expect(decoded.id == 1)
-        #expect(decoded.method == Ping.name)
+        #expect(decoded.method == Discover.name)
     }
 }

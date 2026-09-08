@@ -92,26 +92,35 @@ struct MetaFieldsTests {
         #expect(decoded._meta?["vendor.example/widgetPrefersBorder"] == .bool(true))
     }
 
-    @Test("Initialize.Result encoding with meta")
-    func testInitializeResultGeneralFields() throws {
-        let meta = Metadata(additionalFields: ["vendor.example/build": .string("v1.0.0")])
-
-        let result = Initialize.Result(
-            protocolVersion: "2024-11-05",
-            capabilities: Server.Capabilities(),
-            serverInfo: Server.Info(name: "test", version: "1.0"),
+    /// `Initialize.Result` is gone with the handshake. `Discover.Result` is what a
+    /// client reads a server's capabilities from now, and its `_meta` is where the
+    /// serverInfo the old result carried as a field has moved to.
+    @Test("Discover.Result carries capabilities and serverInfo through _meta")
+    func testDiscoverResultGeneralFields() throws {
+        let result = Discover.Result(
+            capabilities: Server.Capabilities(tools: .init(listChanged: true)),
             instructions: "Test server",
-            _meta: meta
+            _meta: .object([
+                MCP20.MetaKey.serverInfo: .object([
+                    "name": .string("test"), "version": .string("1.0"),
+                ])
+            ])
         )
 
         let data = try JSONEncoder().encode(result)
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
 
-        let metaObject = json?["_meta"] as? [String: Any]
-        #expect(metaObject?["vendor.example/build"] as? String == "v1.0.0")
+        // Every field this revision marks REQUIRED on a DiscoverResult must be on the
+        // wire, not merely on the Swift type.
+        #expect(json?["supportedVersions"] as? [String] == ["2026-07-28"])
+        #expect(json?["resultType"] as? String == "complete")
+        #expect(json?["ttlMs"] as? Int == 0)
+        #expect(json?["cacheScope"] as? String == "private")
 
-        let decoded = try JSONDecoder().decode(Initialize.Result.self, from: data)
-        #expect(decoded._meta?["vendor.example/build"] == .string("v1.0.0"))
+        let decoded = try JSONDecoder().decode(Discover.Result.self, from: data)
+        #expect(decoded.serverInfo?.name == "test")
+        #expect(decoded.serverInfo?.version == "1.0")
+        #expect(decoded.capabilities.tools?.listChanged == true)
     }
 
     @Test("ListTools.Result encoding with meta")

@@ -12,17 +12,19 @@ public actor Server {
         /// The default configuration.
         public static let `default` = Configuration(strict: false)
 
-        /// The strict configuration.
+        /// Retained as a spelling of ``default``.
+        ///
+        /// In MCP 2026-07-28 there is no handshake to be strict about: every request
+        /// carries its own protocol version and capability declaration, and the
+        /// obligations that used to be gated on `strict` — version pinning, `_meta`
+        /// validation, capability agreement — are now unconditional MUSTs. So this
+        /// flag no longer changes behaviour. It is kept, and kept `public`, only so
+        /// that the ~21 consumers passing `.strict` or `Configuration(strict:)`
+        /// continue to compile; a fleet-wide trim is separate work.
         public static let strict = Configuration(strict: true)
 
-        /// When strict mode is enabled, the server:
-        /// - Requires clients to send an initialize request before any other requests
-        /// - Rejects all requests from uninitialized clients with a protocol error
-        ///
-        /// While the MCP specification requires clients to initialize the connection
-        /// before sending other requests, some implementations may not follow this.
-        /// Disabling strict mode allows the server to be more lenient with non-compliant
-        /// clients, though this may lead to undefined behavior.
+        /// No longer consulted. See ``strict``.
+        @available(*, deprecated, message: "MCP 2026-07-28 has no handshake to gate; this flag is ignored.")
         public var strict: Bool
     }
 
@@ -175,16 +177,15 @@ public actor Server {
     /// Pending requests sent to the client, awaiting responses
     private var pendingRequests: [ID: AnyPendingRequest] = [:]
 
-    /// Whether the server is initialized
-    private var isInitialized = false
-    /// The client information
-    private var clientInfo: Client.Info?
-    /// The client capabilities
-    private var clientCapabilities: Client.Capabilities?
-    /// The protocol version
-    private var protocolVersion: String?
-    /// The list of subscriptions
-    private var subscriptions: [String: Set<ID>] = [:]
+    /// Live `subscriptions/listen` streams: the filter each one opted into, by the
+    /// JSON-RPC id of the request that opened it.
+    ///
+    /// This replaces both the old `subscriptions` map and the standalone GET stream.
+    /// There is deliberately no client-identity state next to it — MCP 2026-07-28
+    /// removed the handshake, and the spec is explicit that a server "MUST NOT infer
+    /// capabilities from prior requests", so anything remembered about a client
+    /// between requests would be a protocol violation waiting to happen.
+    private var listenStreams: [ID: SubscriptionsListen.Filter] = [:]
     /// The task for the message handling loop
     private var task: Task<Void, Never>?
 
@@ -202,16 +203,16 @@ public actor Server {
         self.instructions = instructions
     }
 
-    /// Start the server
-    /// - Parameters:
-    ///   - transport: The transport to use for the server
-    ///   - initializeHook: An optional hook that runs when the client sends an initialize request
-    public func start(
-        transport: any Transport,
-        initializeHook: (@Sendable (Client.Info, Client.Capabilities) async throws -> Void)? = nil
-    ) async throws {
+    /// Start the server.
+    ///
+    /// - Parameter transport: The transport to serve on.
+    ///
+    /// There is no `initializeHook` parameter any more: MCP 2026-07-28 has no
+    /// `initialize` request to hook. Per-request client information is available to
+    /// each handler through ``Server/currentHandlerContext``'s ``HandlerContext/requestMeta``.
+    public func start(transport: any Transport) async throws {
         self.connection = transport
-        registerDefaultHandlers(initializeHook: initializeHook)
+        registerDefaultHandlers()
         registerCancellationHandler()
         try await transport.connect()
 
@@ -318,9 +319,39 @@ public actor Server {
         /// path.
         public let httpContext: HTTPRequest?
 
-        package init(id: ID, httpContext: HTTPRequest?) {
+        /// What this request declared about its client: protocol version,
+        /// capabilities, optional identity, and the log level it opted into.
+        ///
+        /// This is where the information the `initialize` handshake used to carry now
+        /// lives. It is per-request by design — the same client may declare different
+        /// capabilities on its next call, and a server must honour what THIS request
+        /// said.
+        public let requestMeta: RequestMeta?
+
+        /// Write a ``CacheHint`` here to control the `ttlMs`/`cacheScope` stamped onto
+        /// the result of a cacheable method. Left untouched, the result is marked
+        /// immediately stale and private.
+        public let cache: CacheHintBox
+
+        /// The answers a client sent back on an MRTR retry, if this request is one.
+        ///
+        /// `nil` on a first attempt. Handlers rarely read this directly — the
+        /// round-trip helpers (`requestSampling`, `requestElicitation`, `listRoots`)
+        /// consult it and either return the answer or throw the ask.
+        public let inputResponses: InputResponses?
+
+        package init(
+            id: ID,
+            httpContext: HTTPRequest?,
+            requestMeta: RequestMeta? = nil,
+            cache: CacheHintBox = CacheHintBox(),
+            inputResponses: InputResponses? = nil
+        ) {
             self.id = id
             self.httpContext = httpContext
+            self.requestMeta = requestMeta
+            self.cache = cache
+            self.inputResponses = inputResponses
         }
     }
 
@@ -365,6 +396,50 @@ public actor Server {
     }
 
     // MARK: - Sending
+
+    // MARK: - Multi-round trips (SEP-2322)
+
+    /// Either return the client's answer, or ask for it.
+    ///
+    /// This is the whole of MRTR from a handler's point of view. On the first attempt
+    /// there is no answer in the request, so the ask is thrown and the dispatcher turns
+    /// it into an `input_required` result. The client fulfils it and retries the
+    /// ORIGINAL request with `inputResponses[key]` filled in; on that pass the answer is
+    /// decoded and returned, and the handler continues as if it had simply been called.
+    ///
+    /// So a handler reads the same either way:
+    ///
+    /// ```swift
+    /// let roots = try await server.listRoots()   // asks, or answers
+    /// ```
+    ///
+    /// - Parameter key: the correlation key. Distinct keys let one handler have several
+    ///   asks outstanding at once; the default is fine when it has one.
+    func roundTrip<M: Method>(key: String, request: Request<M>) async throws -> M.Result {
+        // MRTR only has meaning INSIDE a handler: the ask travels back as that
+        // request's own result, so with no request in flight there is nowhere to put
+        // it. Saying so plainly matters — the alternative was a bare `-32021 requires
+        // the client sampling capability`, which blames the caller's capabilities for
+        // what is actually a call from the wrong place.
+        guard let context = Server.currentHandlerContext else {
+            throw MCPError.internalError(
+                """
+                \(M.name) can only be requested from inside a method handler. MCP \
+                \(Version.current) removed server-initiated requests: the ask is \
+                returned as the in-flight request's own `input_required` result \
+                (SEP-2322), so there must be a request to attach it to.
+                """)
+        }
+        if let responses = context.inputResponses, let answer = responses.inputResponses[key] {
+            let data = try JSONEncoder().encode(answer)
+            return try JSONDecoder().decode(M.Result.self, from: data)
+        }
+        throw try InputRequiredSignal(
+            result: .asking(
+                key: key,
+                request: request,
+                requestState: Server.currentHandlerContext?.inputResponses?.requestState))
+    }
 
     /// Send a response to a request
     public func send<M: Method>(_ response: Response<M>) async throws {
@@ -475,6 +550,7 @@ public actor Server {
     /// - Throws: MCPError if the request fails
     /// - SeeAlso: https://modelcontextprotocol.io/docs/concepts/sampling#how-sampling-works
     public func requestSampling(
+        key: String = "sampling",
         messages: [Sampling.Message],
         modelPreferences: Sampling.ModelPreferences? = nil,
         systemPrompt: String? = nil,
@@ -488,7 +564,7 @@ public actor Server {
             throw MCPError.internalError("Server connection not initialized")
         }
 
-        try validateClientCapability(\.sampling, "Sampling")
+        try requireClientCapability(\.sampling, "sampling", required: .init(sampling: .init()))
 
         let request = CreateSamplingMessage.request(
             .init(
@@ -503,8 +579,7 @@ public actor Server {
             )
         )
 
-        let result = try await sendAndAwait(request)
-        return result
+        return try await roundTrip(key: key, request: request)
     }
 
     // MARK: - Elicitation
@@ -530,6 +605,7 @@ public actor Server {
     /// - Throws: MCPError if the request fails
     /// - SeeAlso: https://modelcontextprotocol.io/docs/concepts/elicitation
     public func requestElicitation(
+        key: String = "elicitation",
         message: String,
         requestedSchema: Elicitation.RequestSchema,
         mode: Elicitation.Mode? = nil,
@@ -539,7 +615,8 @@ public actor Server {
             throw MCPError.internalError("Server connection not initialized")
         }
 
-        try validateClientCapability(\.elicitation, "Elicitation")
+        try requireClientCapability(
+            \.elicitation, "elicitation", required: .init(elicitation: .init()))
 
         let request = CreateElicitation.request(
             .form(
@@ -552,8 +629,7 @@ public actor Server {
             )
         )
 
-        let result = try await sendAndAwait(request)
-        return result
+        return try await roundTrip(key: key, request: request)
     }
 
     /// Request user input from the client using URL-based elicitation
@@ -570,6 +646,7 @@ public actor Server {
     /// - Throws: MCPError if the request fails
     /// - SeeAlso: https://modelcontextprotocol.io/docs/concepts/elicitation
     public func requestElicitation(
+        key: String = "elicitation",
         message: String,
         url: String,
         elicitationId: String,
@@ -579,7 +656,8 @@ public actor Server {
             throw MCPError.internalError("Server connection not initialized")
         }
 
-        try validateClientCapability(\.elicitation, "Elicitation")
+        try requireClientCapability(
+            \.elicitation, "elicitation", required: .init(elicitation: .init()))
 
         let request = CreateElicitation.request(
             .url(
@@ -592,8 +670,7 @@ public actor Server {
             )
         )
 
-        let result = try await sendAndAwait(request)
-        return result
+        return try await roundTrip(key: key, request: request)
     }
 
     // MARK: - Logging
@@ -651,16 +728,15 @@ public actor Server {
     /// - Returns: Array of Root objects representing accessible directories/files
     /// - Throws: MCPError if the client doesn't support roots or request fails
     /// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/client/roots
-    public func listRoots() async throws -> [Root] {
+    public func listRoots(key: String = "roots") async throws -> [Root] {
         guard connection != nil else {
             throw MCPError.internalError("Server connection not initialized")
         }
 
-        try validateClientCapability(\.roots, "Roots")
+        try requireClientCapability(\.roots, "roots", required: .init(roots: .init()))
 
         let request = ListRoots.request()
-        let result = try await sendAndAwait(request)
-        return result.roots
+        return try await roundTrip(key: key, request: request).roots
     }
 
     /// A JSON-RPC batch containing multiple requests and/or notifications
@@ -758,28 +834,31 @@ public actor Server {
                 "id": "\(request.id)",
             ])
 
-        if configuration.strict {
-            // The client SHOULD NOT send requests other than pings
-            // before the server has responded to the initialize request.
-            switch request.method {
-            case Initialize.name, Ping.name:
-                break
-            default:
-                try checkInitialized()
-            }
+        // A method this revision removed is refused, never served. Answering it would
+        // be exactly the backward compatibility a forward-only revision exists to end,
+        // and a client that got an answer would have no way to know it was talking to
+        // the wrong protocol.
+        if MCP20.removedMethods.contains(request.method) {
+            let error = MCPError.methodNotFound(
+                "\(request.method) was removed in MCP \(Version.current); this server does not downgrade")
+            return try await respond(AnyMethod.response(id: request.id, error: error), send: sendResponse)
         }
 
         // Find handler for method name
         guard let handler = methodHandlers[request.method] else {
             let error = MCPError.methodNotFound("Unknown method: \(request.method)")
-            let response = AnyMethod.response(id: request.id, error: error)
+            return try await respond(AnyMethod.response(id: request.id, error: error), send: sendResponse)
+        }
 
-            if sendResponse {
-                try await send(response)
-                return nil
-            }
-
-            return response
+        // A method whose capability this server did not advertise is `-32601`, the same
+        // as an unknown method — the spec treats "gated behind a capability the server
+        // did not advertise" as method-not-found. Enforcing it here is what keeps
+        // `server/discover` honest: what is advertised and what is dispatched cannot
+        // drift apart, because they are read from the same value.
+        if let missing = undeclaredCapability(for: request.method) {
+            let error = MCPError.methodNotFound(
+                "\(request.method) requires the \(missing) capability, which this server does not advertise")
+            return try await respond(AnyMethod.response(id: request.id, error: error), send: sendResponse)
         }
 
         // Ask the transport for the originating HTTP request so handlers can observe
@@ -787,7 +866,16 @@ public actor Server {
         // that don't carry HTTP context (stdio, in-memory) don't conform.
         let httpContext = await (connection as? any HTTPContextProviding)?
             .httpRequestContext(for: request.id)
-        let handlerContext = HandlerContext(id: request.id, httpContext: httpContext)
+        // `_meta` has already been validated by the HTTP transport, which can compare
+        // it against the headers. Re-reading it here (without a header to compare to)
+        // is what makes the same information available on stdio and in-memory
+        // transports, where there are no headers at all.
+        let requestMeta = try? RequestMeta.validating(params: request.params, headerVersion: nil).get()
+        let handlerContext = HandlerContext(
+            id: request.id,
+            httpContext: httpContext,
+            requestMeta: requestMeta,
+            inputResponses: InputResponses.from(params: request.params))
 
         // Create a task to handle the request with cancellation support.
         // Set currentHandlerContext as a task local so handlers see it.
@@ -808,6 +896,13 @@ public actor Server {
                         metadata: ["id": "\(request.id)", "method": "\(request.method)"]
                     )
                     throw CancellationError()
+                } catch let ask as InputRequiredSignal {
+                    // Rethrow, do NOT wrap. An MRTR ask is not a failure, and the
+                    // wrapping below would turn it into `-32603 internal error` before
+                    // the dispatcher could recognise it — which is exactly what
+                    // happened: every input_required scenario failed with
+                    // "Internal error ... InputRequiredSignal error 1".
+                    throw ask
                 } catch {
                     let mcpError =
                         error as? MCPError ?? MCPError.internalError(error.localizedDescription)
@@ -826,27 +921,73 @@ public actor Server {
 
         do {
             let response = try await handlerTask.value
-
-            if sendResponse {
-                try await send(response)
-                return nil
-            }
-
-            return response
+            let stamped = stamping(
+                response, method: request.method, cacheHint: handlerContext.cache.hint)
+            return try await respond(stamped, send: sendResponse)
         } catch is CancellationError {
             // Request was cancelled, don't send a response per MCP spec
             return nil
+        } catch let ask as InputRequiredSignal {
+            // Not a failure: the handler is asking the client for something. In this
+            // revision that travels as a SUCCESSFUL result whose `resultType` is
+            // `input_required`, because there is no server→client request channel left
+            // to ask on. Encoding it as an error would tell the client the call failed.
+            return try await respond(ask.response(id: request.id), send: sendResponse)
         } catch {
             // This should not happen as errors are caught in the task
             let mcpError = error as? MCPError ?? MCPError.internalError(error.localizedDescription)
-            let response = AnyMethod.response(id: request.id, error: mcpError)
+            return try await respond(AnyMethod.response(id: request.id, error: mcpError), send: sendResponse)
+        }
+    }
 
-            if sendResponse {
-                try await send(response)
-                return nil
-            }
+    /// Send `response` or hand it back, depending on whether the caller is dispatching
+    /// a single request or assembling a batch.
+    ///
+    /// Every exit from ``handleRequest`` used to repeat this four-line dance; the
+    /// repetition is how the result-stamping step went missing from some paths in the
+    /// first place.
+    private func respond(
+        _ response: Response<AnyMethod>,
+        send sendResponse: Bool
+    ) async throws -> Response<AnyMethod>? {
+        if sendResponse {
+            try await send(response)
+            return nil
+        }
+        return response
+    }
 
-            return response
+    /// Add the fields MCP 2026-07-28 requires on a successful result.
+    ///
+    /// Errors pass through untouched — `resultType` belongs to `Result`, and a
+    /// JSON-RPC error object has no such member.
+    private func stamping(
+        _ response: Response<AnyMethod>,
+        method: String,
+        cacheHint: CacheHint?
+    ) -> Response<AnyMethod> {
+        guard case .success(let value) = response.result else { return response }
+        return Response(
+            id: response.id,
+            result: ResultEnvelope.stamp(
+                value, method: method, cacheHint: cacheHint, serverInfo: serverInfo))
+    }
+
+    /// The server capability `method` needs but this server does not advertise, if any.
+    private func undeclaredCapability(for method: String) -> String? {
+        switch method {
+        case ListTools.name, CallTool.name:
+            return capabilities.tools == nil ? "tools" : nil
+        case ListPrompts.name, GetPrompt.name:
+            return capabilities.prompts == nil ? "prompts" : nil
+        case ListResources.name, ReadResource.name, ListResourceTemplates.name:
+            return capabilities.resources == nil ? "resources" : nil
+        case Complete.name:
+            return capabilities.completions == nil ? "completions" : nil
+        default:
+            // `server/discover`, `subscriptions/listen` and cancellation are protocol
+            // surface, not capabilities — they are never gated.
+            return nil
         }
     }
 
@@ -854,13 +995,6 @@ public actor Server {
         await logger?.trace(
             "Processing notification",
             metadata: ["method": "\(message.method)"])
-
-        if configuration.strict {
-            // Check initialization state unless this is an initialized notification
-            if message.method != InitializedNotification.name {
-                try checkInitialized()
-            }
-        }
 
         // Find notification handlers for this method
         guard let handlers = notificationHandlers[message.method] else { return }
@@ -896,81 +1030,95 @@ public actor Server {
         }
     }
 
-    private func checkInitialized() throws {
-        guard isInitialized else {
-            throw MCPError.invalidRequest("Server is not initialized")
-        }
-    }
-
-    /// Validate the client capabilities.
-    /// Throws an error if the server is configured to be strict and the capability is not supported.
-    private func validateClientCapability<T>(
+    /// Require a client capability that THIS request declared.
+    ///
+    /// The check is per-request because the declaration is per-request: the spec
+    /// forbids inferring capabilities from an earlier call. A request that did not
+    /// declare what the server needs gets `-32021`, whose `data.requiredCapabilities`
+    /// tells the client exactly what to declare on the retry — a distinct code from
+    /// `-32601`, because "you can't do this" and "I can't do this" are different
+    /// problems with different fixes.
+    func requireClientCapability<T>(
         _ keyPath: KeyPath<Client.Capabilities, T?>,
-        _ name: String
-    )
-        throws
-    {
-        if configuration.strict {
-            guard let capabilities = clientCapabilities else {
-                throw MCPError.methodNotFound("Client capabilities not initialized")
-            }
-            guard capabilities[keyPath: keyPath] != nil else {
-                throw MCPError.methodNotFound("\(name) is not supported by the client")
-            }
+        _ name: String,
+        required: Client.Capabilities
+    ) throws {
+        // Called from outside a handler there is nothing to check — and blaming the
+        // caller's capabilities would be misleading. `roundTrip` raises the accurate
+        // error for that case, so this one steps aside.
+        guard Server.currentHandlerContext != nil else { return }
+        let declared = Server.currentHandlerContext?.requestMeta?.clientCapabilities
+        guard let declared, declared[keyPath: keyPath] != nil else {
+            throw MCPError.missingRequiredClientCapability(
+                message: "This request requires the client \(name) capability",
+                requiredCapabilities: required)
         }
     }
 
-    private func registerDefaultHandlers(
-        initializeHook: (@Sendable (Client.Info, Client.Capabilities) async throws -> Void)?
-    ) {
-        // Initialize
-        withMethodHandler(Initialize.self) { [weak self] params in
-            guard let self = self else {
-                throw MCPError.internalError("Server was deallocated")
-            }
-
-            guard await !self.isInitialized else {
-                throw MCPError.invalidRequest("Server is already initialized")
-            }
-
-            // Call initialization hook if registered
-            if let hook = initializeHook {
-                try await hook(params.clientInfo, params.capabilities)
-            }
-
-            // Perform version negotiation
-            let clientRequestedVersion = params.protocolVersion
-            let negotiatedProtocolVersion = Version.negotiate(
-                clientRequestedVersion: clientRequestedVersion)
-
-            // Set initial state with the negotiated protocol version
-            await self.setInitialState(
-                clientInfo: params.clientInfo,
-                clientCapabilities: params.capabilities,
-                protocolVersion: negotiatedProtocolVersion
-            )
-
-            return Initialize.Result(
-                protocolVersion: negotiatedProtocolVersion,
+    private func registerDefaultHandlers() {
+        // `server/discover` is a MUST to implement — and, just as importantly, never a
+        // precondition. A server that refuses work until discover has been called has
+        // rebuilt `initialize` under a new name.
+        //
+        // The capabilities it reports are `self.capabilities`, the same value
+        // `undeclaredCapability(for:)` gates dispatch on, so what is advertised and
+        // what is served cannot disagree.
+        withMethodHandler(Discover.self) { [weak self] _ in
+            guard let self else { throw MCPError.internalError("Server was deallocated") }
+            return Discover.Result(
+                supportedVersions: Array(Version.supported),
                 capabilities: await self.capabilities,
-                serverInfo: self.serverInfo,
                 instructions: self.instructions
             )
         }
 
-        // Ping
-        withMethodHandler(Ping.self) { _ in return Empty() }
+        // `subscriptions/listen` replaces the standalone GET SSE stream and
+        // `resources/subscribe`. The handler's job is only to record what the stream
+        // opted into and acknowledge it; the transport keeps the response open.
+        withMethodHandler(SubscriptionsListen.self) { [weak self] params in
+            guard let self else { throw MCPError.internalError("Server was deallocated") }
+            guard let id = Server.currentHandlerContext?.id else {
+                throw MCPError.internalError("subscriptions/listen dispatched without a request id")
+            }
+            let honoured = params.notifications.honoured(given: await self.capabilities)
+            await self.openListenStream(id: id, filter: honoured)
+            return SubscriptionsListen.Result(subscriptionID: id, serverInfo: self.serverInfo)
+        }
     }
 
-    private func setInitialState(
-        clientInfo: Client.Info,
-        clientCapabilities: Client.Capabilities,
-        protocolVersion: String
-    ) async {
-        self.clientInfo = clientInfo
-        self.clientCapabilities = clientCapabilities
-        self.protocolVersion = protocolVersion
-        self.isInitialized = true
+    /// Record a live listen stream and acknowledge it.
+    ///
+    /// The acknowledgement MUST be the first message carrying this subscription's id,
+    /// so it is sent here, before the filter can admit anything else.
+    private func openListenStream(id: ID, filter: SubscriptionsListen.Filter) async {
+        listenStreams[id] = filter
+        let ack = Message<SubscriptionsAcknowledgedNotification>(
+            method: SubscriptionsAcknowledgedNotification.name,
+            params: .init(notifications: filter, subscriptionID: id))
+        try? await notify(ack)
+    }
+
+    /// Forget a listen stream. Called when its transport channel goes away.
+    public func closeListenStream(id: ID) {
+        listenStreams.removeValue(forKey: id)
+    }
+
+    /// The live listen streams that opted into `method`.
+    ///
+    /// A notification is delivered only to streams that asked for its type: *"the
+    /// server MUST NOT send notification types the client has not explicitly
+    /// requested"*. Broadcasting to every stream would be the easy implementation and
+    /// a conformance failure.
+    public func listenStreams(admitting method: String) -> [ID] {
+        listenStreams.filter { $0.value.admits(notification: method) }.map(\.key)
+    }
+
+    /// The live listen streams subscribed to `uri`.
+    public func listenStreams(admittingResource uri: String) -> [ID] {
+        listenStreams
+            .filter { $0.value.admits(notification: ResourceUpdatedNotification.name)
+                && $0.value.admits(resourceURI: uri) }
+            .map(\.key)
     }
 
     /// Cancel and remove a pending request task

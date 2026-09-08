@@ -134,6 +134,18 @@ public enum Complete: Method {
     }
 
     public struct Result: Hashable, Codable, Sendable {
+        /// What kind of result this is (MCP 2026-07-28, REQUIRED on the wire).
+        ///
+        /// **Decode-only, deliberately.** It is absent from `encode(to:)` because the
+        /// server stamps it once at the dispatch seam (``ResultEnvelope/stamp``), where
+        /// it cannot be forgotten for one method out of eight. Reading it, though, has
+        /// to happen HERE: a keyed container silently ignores unknown keys, so without
+        /// this property a peer's `input_required` result would decode as a perfectly
+        /// valid `complete` one with empty content — no throw, no log, wrong answer.
+        ///
+        /// Defaulted so no caller has to pass it and no existing construction breaks.
+        public var resultType: ResultType = .complete
+
         /// The completion result
         public let completion: Completion
         /// Optional metadata about this result
@@ -145,7 +157,7 @@ public enum Complete: Method {
         }
 
         private enum CodingKeys: String, CodingKey, CaseIterable {
-            case completion, _meta
+            case completion, _meta, resultType
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -156,6 +168,7 @@ public enum Complete: Method {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            resultType = try container.decodeIfPresent(ResultType.self, forKey: .resultType) ?? .complete
             completion = try container.decode(Completion.self, forKey: .completion)
             _meta = try container.decodeIfPresent(Metadata.self, forKey: ._meta)
         }

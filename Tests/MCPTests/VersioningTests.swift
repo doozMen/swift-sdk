@@ -1,62 +1,53 @@
+import class Foundation.JSONEncoder
+import class Foundation.JSONSerialization
 import Testing
 
 @testable import MCP
 
-@Suite("Version Negotiation Tests")
+/// A forward-only package has no negotiation to test — it has a REFUSAL to test.
+///
+/// The old suite here asserted that a client asking for `2024-11-05` got `2024-11-05`
+/// back, and that anything unrecognised was silently answered with the server's latest.
+/// That silent downgrade is precisely what this revision removes: a client would appear
+/// to connect and then receive a wire format it did not ask for. So these tests assert
+/// the opposite property — that exactly one revision is spoken and every other one is
+/// rejected rather than accommodated.
+@Suite("Forward-only version pinning")
 struct VersioningTests {
-    @Test("Client requests latest supported version")
-    func testClientRequestsLatestSupportedVersion() {
-        let clientVersion = Version.latest
-        let negotiatedVersion = Version.negotiate(clientRequestedVersion: clientVersion)
-        #expect(negotiatedVersion == Version.latest)
+    @Test("Exactly one revision is supported")
+    func testSingleSupportedRevision() {
+        #expect(Version.supported == ["2026-07-28"])
+        #expect(Version.current == "2026-07-28")
+        #expect(Version.latest == Version.current)
     }
 
-    @Test("Client requests older supported version")
-    func testClientRequestsOlderSupportedVersion() {
-        let clientVersion = "2024-11-05"
-        let negotiatedVersion = Version.negotiate(clientRequestedVersion: clientVersion)
-        #expect(negotiatedVersion == "2024-11-05")
+    @Test("Every retired revision is refused, not downgraded to")
+    func testRetiredRevisionsRefused() {
+        for retired in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+            #expect(!Version.supports(retired), "\(retired) must not be supported")
+        }
     }
 
-    @Test("Client requests unsupported version")
-    func testClientRequestsUnsupportedVersion() {
-        let clientVersion = "2023-01-01"  // An unsupported version
-        let negotiatedVersion = Version.negotiate(clientRequestedVersion: clientVersion)
-        #expect(negotiatedVersion == Version.latest)
+    @Test("Garbage, empty and future revisions are all refused")
+    func testUnrecognisedRevisionsRefused() {
+        for bogus in ["", "not-a-version", "2023-01-01", "2027-01-01", "2026-07-28 "] {
+            #expect(!Version.supports(bogus), "\(bogus.debugDescription) must not be supported")
+        }
     }
 
-    @Test("Client requests empty version string")
-    func testClientRequestsEmptyVersionString() {
-        let clientVersion = ""
-        let negotiatedVersion = Version.negotiate(clientRequestedVersion: clientVersion)
-        #expect(negotiatedVersion == Version.latest)
-    }
+    @Test("An unsupported version reports what IS supported, so a client can retry")
+    func testUnsupportedErrorCarriesSupportedList() throws {
+        let error = MCPError.unsupportedProtocolVersion(
+            requested: "2025-11-25", supported: Version.supported.sorted())
+        #expect(error.code == -32022)
 
-    @Test("Client requests garbage version string")
-    func testClientRequestsGarbageVersionString() {
-        let clientVersion = "not-a-version"
-        let negotiatedVersion = Version.negotiate(clientRequestedVersion: clientVersion)
-        #expect(negotiatedVersion == Version.latest)
-    }
-
-    @Test("Server's supported versions correctly defined")
-    func testServerSupportedVersions() {
-        #expect(Version.supported.contains("2025-11-25"))
-        #expect(Version.supported.contains("2025-06-18"))
-        #expect(Version.supported.contains("2025-03-26"))
-        #expect(Version.supported.contains("2024-11-05"))
-        #expect(Version.supported.count == 4)
-    }
-
-    @Test("Server's latest version is correct")
-    func testServerLatestVersion() {
-        #expect(Version.latest == "2025-11-25")
-    }
-
-    @Test("Client requests new 2025-11-25 version")
-    func testClientRequests2025_11_25Version() {
-        let clientVersion = "2025-11-25"
-        let negotiatedVersion = Version.negotiate(clientRequestedVersion: clientVersion)
-        #expect(negotiatedVersion == "2025-11-25")
+        // `data.supported` and `data.requested` are both REQUIRED for this code, so the
+        // encoding is asserted rather than assumed: an error that omits them is a
+        // conformance failure the type system cannot catch.
+        let encoded = try JSONEncoder().encode(error)
+        let decoded = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        let data = decoded?["data"] as? [String: Any]
+        #expect(data?["requested"] as? String == "2025-11-25")
+        #expect(data?["supported"] as? [String] == ["2026-07-28"])
     }
 }

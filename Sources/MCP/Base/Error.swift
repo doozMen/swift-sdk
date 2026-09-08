@@ -40,7 +40,25 @@ public enum MCPError: Swift.Error, Sendable {
     // MCP specific errors
     case urlElicitationRequired(message: String, elicitations: [URLElicitationInfo])  // -32042
 
-    // Transport specific errors
+    // MCP 2026-07-28 protocol errors. This revision moves routing metadata into
+    // headers and per-request `_meta`, and gives each class of violation its own
+    // code so a client can tell "you addressed me wrong" from "you asked for
+    // something I don't have". All three are answered with HTTP 400.
+    /// The HTTP headers disagree with the request body, or a required header is
+    /// missing or malformed.
+    case headerMismatch(String?)  // -32020
+    /// Processing the request needs a client capability the request did not declare
+    /// in `_meta["io.modelcontextprotocol/clientCapabilities"]`.
+    case missingRequiredClientCapability(
+        message: String, requiredCapabilities: Client.Capabilities)  // -32021
+    /// The requested protocol revision is not one this implementation speaks.
+    case unsupportedProtocolVersion(requested: String, supported: [String])  // -32022
+
+    // Transport specific errors.
+    //
+    // These sit at -32050/-32051, not the -32000/-32001 they used to use: MCP
+    // 2026-07-28 retires the -32000...-32019 band, and a transport failure reported
+    // inside a retired range is a code a conformant peer may reinterpret.
     case connectionClosed
     case transportError(Swift.Error)
 
@@ -54,8 +72,11 @@ public enum MCPError: Swift.Error, Sendable {
         case .internalError: return -32603
         case .serverError(let code, _): return code
         case .urlElicitationRequired: return -32042
-        case .connectionClosed: return -32000
-        case .transportError: return -32001
+        case .headerMismatch: return -32020
+        case .missingRequiredClientCapability: return -32021
+        case .unsupportedProtocolVersion: return -32022
+        case .connectionClosed: return -32050
+        case .transportError: return -32051
         }
     }
 
@@ -93,6 +114,12 @@ extension MCPError: LocalizedError {
             return "Server error: \(message)"
         case .urlElicitationRequired(let message, _):
             return "URL elicitation required: \(message)"
+        case .headerMismatch(let detail):
+            return "Header mismatch" + (detail.map { ": \($0)" } ?? "")
+        case .missingRequiredClientCapability(let message, _):
+            return message
+        case .unsupportedProtocolVersion(let requested, _):
+            return "Unsupported protocol version: \(requested)"
         case .connectionClosed:
             return "Connection closed"
         case .transportError(let error):
@@ -116,6 +143,12 @@ extension MCPError: LocalizedError {
             return "Server-defined error occurred"
         case .urlElicitationRequired:
             return "The server requires user authentication or input via external URL"
+        case .headerMismatch:
+            return "The request's HTTP headers do not agree with its body"
+        case .missingRequiredClientCapability:
+            return "The request did not declare a capability the server needs to answer it"
+        case .unsupportedProtocolVersion:
+            return "The server does not speak the requested protocol revision"
         case .connectionClosed:
             return "The connection to the server was closed"
         case .transportError(let error):
@@ -138,6 +171,12 @@ extension MCPError: LocalizedError {
                 return "Visit \(first.url) to complete the required authentication or input"
             }
             return "Complete the required URL-based elicitation"
+        case .headerMismatch:
+            return "Mirror the body's method and subject in Mcp-Method / Mcp-Name"
+        case .missingRequiredClientCapability(_, let required):
+            return "Declare \(required) in _meta[\"io.modelcontextprotocol/clientCapabilities\"]"
+        case .unsupportedProtocolVersion(_, let supported):
+            return "Retry with one of: \(supported.joined(separator: ", "))"
         case .connectionClosed:
             return "Try reconnecting to the server"
         default:
@@ -203,6 +242,23 @@ extension MCPError: Codable {
                 ["elicitations": Value.array(elicitationsData.map { .object($0) })],
                 forKey: .data
             )
+        case .headerMismatch(let detail):
+            try container.encode(errorDescription ?? "Unknown error", forKey: .message)
+            if let detail { try container.encode(["detail": detail], forKey: .data) }
+        case .missingRequiredClientCapability(let message, let required):
+            // `data.requiredCapabilities` is REQUIRED by the spec for this code, so it
+            // is encoded unconditionally rather than through the optional-detail path.
+            try container.encode(message, forKey: .message)
+            try container.encode(["requiredCapabilities": required], forKey: .data)
+        case .unsupportedProtocolVersion(let requested, let supported):
+            try container.encode(errorDescription ?? "Unknown error", forKey: .message)
+            try container.encode(
+                [
+                    "requested": Value.string(requested),
+                    "supported": .array(supported.map { .string($0) }),
+                ],
+                forKey: .data
+            )
         case .connectionClosed:
             try container.encode(errorDescription ?? "Unknown error", forKey: .message)
         case .transportError(let error):
@@ -257,9 +313,25 @@ extension MCPError: Codable {
                 }
             }
             self = .urlElicitationRequired(message: message, elicitations: elicitations)
-        case -32000:
+        case -32020:
+            self = .headerMismatch(unwrapDetail(message))
+        case -32021:
+            let required =
+                data?["requiredCapabilities"]
+                .flatMap { try? JSONDecoder().decode(Client.Capabilities.self, from: JSONEncoder().encode($0)) }
+                ?? .init()
+            self = .missingRequiredClientCapability(message: message, requiredCapabilities: required)
+        case -32022:
+            var requested = ""
+            if case .string(let r) = data?["requested"] { requested = r }
+            var supported: [String] = []
+            if case .array(let items) = data?["supported"] {
+                supported = items.compactMap { if case .string(let v) = $0 { return v } else { return nil } }
+            }
+            self = .unsupportedProtocolVersion(requested: requested, supported: supported)
+        case -32050:
             self = .connectionClosed
-        case -32001:
+        case -32051:
             // Extract underlying error string if present
             let underlyingErrorString =
                 data?["error"].flatMap { val -> String? in
@@ -293,6 +365,17 @@ extension MCPError: Equatable {
             return c1 == c2 && m1 == m2
         case (.urlElicitationRequired(let m1, let e1), .urlElicitationRequired(let m2, let e2)):
             return m1 == m2 && e1 == e2
+        case (.headerMismatch(let a), .headerMismatch(let b)): return a == b
+        case (
+            .missingRequiredClientCapability(let m1, let c1),
+            .missingRequiredClientCapability(let m2, let c2)
+        ):
+            return m1 == m2 && c1 == c2
+        case (
+            .unsupportedProtocolVersion(let r1, let s1),
+            .unsupportedProtocolVersion(let r2, let s2)
+        ):
+            return r1 == r2 && s1 == s2
         case (.connectionClosed, .connectionClosed): return true
         case (.transportError(let a), .transportError(let b)):
             return a.localizedDescription == b.localizedDescription
@@ -322,6 +405,14 @@ extension MCPError: Hashable {
         case .urlElicitationRequired(let message, let elicitations):
             hasher.combine(message)
             hasher.combine(elicitations)
+        case .headerMismatch(let detail):
+            hasher.combine(detail)
+        case .missingRequiredClientCapability(let message, let required):
+            hasher.combine(message)
+            hasher.combine(required)
+        case .unsupportedProtocolVersion(let requested, let supported):
+            hasher.combine(requested)
+            hasher.combine(supported)
         case .connectionClosed:
             break
         case .transportError(let error):

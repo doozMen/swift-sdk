@@ -35,62 +35,47 @@ struct LoggingTests {
         }
     }
 
-    // MARK: - SetLoggingLevel Tests
+    // MARK: - Log level selection
+    //
+    // The `logging/setLevel` request tests that used to live here are DELETED, not
+    // adapted: the request no longer exists. The level is now named per-request in
+    // `_meta["io.modelcontextprotocol/logLevel"]`, and — the part worth testing — its
+    // ABSENCE means the server MUST NOT send log notifications for that request at
+    // all. A renamed setLevel test would have asserted nothing about that rule.
 
-    @Test("SetLoggingLevel request initialization")
-    func testSetLoggingLevelRequest() throws {
-        let request = SetLoggingLevel.request(.init(level: .info))
+    @Test("A request that names no log level opts out of log notifications entirely")
+    func testAbsentLogLevelMeansSilence() throws {
+        let silent = RequestMeta(protocolVersion: Version.current)
+        #expect(silent.logLevel == nil)
 
-        #expect(request.method == "logging/setLevel")
-        #expect(request.params.level == LogLevel.info)
-    }
-
-    @Test("SetLoggingLevel request encoding")
-    func testSetLoggingLevelRequestEncoding() throws {
-        let request = SetLoggingLevel.request(.init(level: .error))
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-
-        let data = try encoder.encode(request)
-        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-
-        #expect(json?["jsonrpc"] as? String == "2.0")
-        #expect(json?["method"] as? String == "logging/setLevel")
-
-        let params = json?["params"] as? [String: Any]
-        #expect(params?["level"] as? String == "error")
-    }
-
-    @Test("SetLoggingLevel request decoding")
-    func testSetLoggingLevelRequestDecoding() throws {
-        let json = """
-        {
-            "jsonrpc": "2.0",
-            "id": "test-id",
-            "method": "logging/setLevel",
-            "params": {
-                "level": "warning"
-            }
+        // Round-trip through the wire shape, because the rule is about what is on the
+        // wire: a `_meta` with no logLevel key, not a Swift `nil` that encodes as one.
+        guard case .object(let meta) = silent.asMetaObject else {
+            #expect(Bool(false), "asMetaObject must be an object")
+            return
         }
-        """
-
-        let decoder = JSONDecoder()
-        let request = try decoder.decode(Request<SetLoggingLevel>.self, from: json.data(using: .utf8)!)
-
-        #expect(request.method == "logging/setLevel")
-        #expect(request.params.level == .warning)
+        #expect(meta[MCP20.MetaKey.logLevel] == nil)
+        #expect(meta[MCP20.MetaKey.protocolVersion] == .string(Version.current))
     }
 
-    @Test("SetLoggingLevel response")
-    func testSetLoggingLevelResponse() throws {
-        let response = SetLoggingLevel.response(id: .random)
+    @Test("A named log level travels in _meta and parses back")
+    func testLogLevelRoundTripsThroughMeta() throws {
+        var asking = RequestMeta(protocolVersion: Version.current)
+        asking.logLevel = .warning
 
-        if case .success = response.result {
-            // Success case
-        } else {
-            Issue.record("Expected success result")
+        guard case .object(let meta) = asking.asMetaObject,
+            case .string(let level) = meta[MCP20.MetaKey.logLevel]
+        else {
+            #expect(Bool(false), "logLevel must be encoded into _meta")
+            return
         }
+        #expect(level == "warning")
+
+        let params = Value.object(["_meta": asking.asMetaObject])
+        let parsed = try RequestMeta.validating(
+            params: params, headerVersion: Version.current
+        ).get()
+        #expect(parsed.logLevel == .warning)
     }
 
     // MARK: - LogMessageNotification Tests
@@ -204,74 +189,57 @@ struct LoggingTests {
 
     // MARK: - Client Integration Tests
 
-    @Test("Client setLoggingLevel sends correct request")
-    func testClientSetLoggingLevel() async throws {
-        let (clientTransport, serverTransport) = await InMemoryTransport.createConnectedPair()
-
+    /// Retitled and re-pointed: `setLoggingLevel` no longer SENDS anything.
+    ///
+    /// `logging/setLevel` was removed. The level now travels per-request in
+    /// `_meta["io.modelcontextprotocol/logLevel"]`, so the observable effect is on the
+    /// NEXT request's body — not on a server handler, and not on the wire at the moment
+    /// it is called. Asserting a server handler ran would be asserting a request that
+    /// no longer exists.
+    @Test("setLoggingLevel stamps the level onto every subsequent request")
+    func testClientLogLevelStampedOnRequests() async throws {
+        let transport = MockTransport()
         let client = Client(name: "TestClient", version: "1.0")
-        let server = Server(
-            name: "TestServer",
-            version: "1.0",
-            capabilities: .init(logging: .init())
-        )
 
-        actor TestState {
-            var receivedLevel: LogLevel?
-            func setLevel(_ level: LogLevel) { receivedLevel = level }
-            func getLevel() -> LogLevel? { receivedLevel }
+        // Answer the discovery `connect` performs, so the client reaches a usable state.
+        let discoverTask = Task {
+            try await Task.sleep(for: .milliseconds(10))
+            if let last = await transport.sentMessages.last,
+                let data = last.data(using: .utf8),
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
+            {
+                try await transport.queue(
+                    response: Discover.response(
+                        id: request.id, result: .init(capabilities: .init(logging: .init()))))
+            }
         }
+        _ = try await client.connect(transport: transport)
+        discoverTask.cancel()
 
-        let state = TestState()
+        await client.setLoggingLevel(.warning)
 
-        // Register handler for setLoggingLevel on server
-        await server.withMethodHandler(SetLoggingLevel.self) { params in
-            await state.setLevel(params.level)
-            return Empty()
-        }
+        // Fire any request and read what actually went out.
+        _ = try await client.send(Discover.request(.init()))
+        try await Task.sleep(for: .milliseconds(50))
 
-        try await server.start(transport: serverTransport)
-        let initResult = try await client.connect(transport: clientTransport)
+        let sent = await transport.sentMessages.last
+        let json =
+            try JSONSerialization.jsonObject(with: Data((sent ?? "").utf8)) as? [String: Any]
+        let meta = (json?["params"] as? [String: Any])?["_meta"] as? [String: Any]
+        #expect(meta?["io.modelcontextprotocol/logLevel"] as? String == "warning")
 
-        // Verify logging capability is advertised
-        #expect(initResult.capabilities.logging != nil)
-
-        // Call setLoggingLevel
-        try await client.setLoggingLevel(.warning)
-
-        // Give time for message processing
-        try await Task.sleep(for: .milliseconds(100))
-
-        // Verify the handler was called
-        #expect(await state.getLevel() == .warning)
+        // Clearing it must REMOVE the key, not send an empty one: absence is what tells
+        // the server to send no log notifications at all.
+        await client.setLoggingLevel(nil)
+        _ = try await client.send(Discover.request(.init()))
+        try await Task.sleep(for: .milliseconds(50))
+        let after = await transport.sentMessages.last
+        let afterJSON =
+            try JSONSerialization.jsonObject(with: Data((after ?? "").utf8)) as? [String: Any]
+        let afterMeta = (afterJSON?["params"] as? [String: Any])?["_meta"] as? [String: Any]
+        #expect(afterMeta?["io.modelcontextprotocol/logLevel"] == nil)
 
         await client.disconnect()
-        await server.stop()
-    }
-
-    @Test("Client setLoggingLevel fails without logging capability")
-    func testClientSetLoggingLevelFailsWithoutCapability() async throws {
-        let (clientTransport, serverTransport) = await InMemoryTransport.createConnectedPair()
-
-        let client = Client(name: "TestClient", version: "1.0", configuration: .strict)
-        let server = Server(
-            name: "TestServer",
-            version: "1.0",
-            capabilities: .init()  // No logging capability
-        )
-
-        try await server.start(transport: serverTransport)
-        let initResult = try await client.connect(transport: clientTransport)
-
-        // Verify logging capability is NOT advertised
-        #expect(initResult.capabilities.logging == nil)
-
-        // Attempt to set logging level should fail in strict mode
-        await #expect(throws: MCPError.self) {
-            try await client.setLoggingLevel(.info)
-        }
-
-        await client.disconnect()
-        await server.stop()
     }
 
     // MARK: - Server Integration Tests

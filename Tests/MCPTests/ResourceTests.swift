@@ -152,10 +152,23 @@ struct ResourceTests {
         #expect(result.contents.count == 2)
     }
 
-    @Test("ResourceSubscribe parameters validation")
-    func testResourceSubscribeParameters() throws {
-        let params = ResourceSubscribe.Parameters(uri: "file://test.txt")
-        #expect(params.uri == "file://test.txt")
+    /// `resources/subscribe` became a filter on `subscriptions/listen`, so what there
+    /// is to assert is the FILTER's behaviour — and specifically that a URI match is a
+    /// prefix match. A notification may name a sub-resource of what was subscribed to,
+    /// so an equality check here would silently drop valid updates.
+    @Test("Resource subscription filter admits sub-resources of what it subscribed to")
+    func testResourceSubscriptionFilter() throws {
+        let filter = SubscriptionsListen.Filter(resourceSubscriptions: ["file://project/"])
+        #expect(filter.admits(resourceURI: "file://project/"))
+        #expect(filter.admits(resourceURI: "file://project/src/main.swift"))
+        #expect(!filter.admits(resourceURI: "file://elsewhere/main.swift"))
+        #expect(filter.admits(notification: ResourceUpdatedNotification.name))
+
+        // An empty filter admits nothing: every notification type is opt-in, and a
+        // server MUST NOT send one the client did not ask for.
+        let empty = SubscriptionsListen.Filter()
+        #expect(!empty.admits(notification: ResourceUpdatedNotification.name))
+        #expect(!empty.admits(resourceURI: "file://project/"))
     }
 
     @Test("ResourceUpdatedNotification parameters validation")

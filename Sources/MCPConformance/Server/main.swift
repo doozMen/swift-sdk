@@ -45,7 +45,7 @@ actor ServerState {
 
 // MARK: - Server Setup
 
-func createConformanceServer(state: ServerState, transport: StatefulHTTPServerTransport) async -> Server {
+func createConformanceServer(state: ServerState) async -> Server {
     let server = Server(
         name: "mcp-conformance-test-server",
         version: "1.0.0",
@@ -96,10 +96,18 @@ func createConformanceServer(state: ServerState, transport: StatefulHTTPServerTr
                 ]),
                 "additionalProperties": .bool(false)
             ]))
-        ])
+        ] + MRTRFixtures.tools)
     }
 
-    await server.withMethodHandler(CallTool.self) { [weak server, transport] params in
+    await server.withMethodHandler(CallTool.self) { [weak server] params in
+        // The MRTR fixtures come first: several of them answer by THROWING an
+        // input-required ask, and a `default:` that returned a plain result would
+        // silently satisfy the harness with the wrong shape.
+        if let result = try MRTRFixtures.handle(
+            name: params.name, answers: Server.currentHandlerContext?.inputResponses)
+        {
+            return result
+        }
         switch params.name {
         case "test_simple_text":
             return .init(content: [.text(text: "This is a simple text response for testing.", annotations: nil, _meta: nil)], isError: false)
@@ -177,15 +185,16 @@ func createConformanceServer(state: ServerState, transport: StatefulHTTPServerTr
 
             return .init(content: [.text(text: "Logging test completed", annotations: nil, _meta: nil)], isError: false)
         case "test_reconnection":
-            // SEP-1699: Close the SSE stream mid-call to trigger client reconnection.
-            // The client should reconnect via GET with Last-Event-ID and receive the
-            // response on the new stream.
-            if let requestID = Server.currentHandlerContext?.id {
-                await transport.closeSSEStream(forRequestID: requestID.description)
-            }
-            // Wait briefly for the client to reconnect before sending the response.
-            try await Task.sleep(for: .milliseconds(100))
-            return .init(content: [.text(text: "Reconnection test completed successfully. If you received this, the client properly reconnected after stream closure.", annotations: nil, _meta: nil)], isError: false)
+            // MCP 2026-07-28 removed SSE event ids and `Last-Event-ID` replay, so there
+            // is no reconnection to test: a broken response stream loses the in-flight
+            // request and the client must re-issue it under a NEW request id. Answering
+            // plainly is more honest than simulating a resume that cannot happen.
+            return .init(
+                content: [.text(
+                    text: "Resumable SSE streams were removed in MCP \(Version.current). "
+                        + "Re-issue the request with a new id instead of resuming.",
+                    annotations: nil, _meta: nil)],
+                isError: false)
         case "test_sampling":
             // Test LLM sampling - request sampling/createMessage from client
             guard let prompt = params.arguments?["prompt"]?.stringValue else {
@@ -376,7 +385,20 @@ func createConformanceServer(state: ServerState, transport: StatefulHTTPServerTr
             Resource(name: "Static Text Resource", uri: "test://static-text", description: "A simple static text resource", mimeType: "text/plain"),
             Resource(name: "Static Binary Resource", uri: "test://static-binary", description: "A simple static binary resource", mimeType: "application/octet-stream"),
             Resource(name: "Watched Resource", uri: "test://watched", description: "A resource that can be subscribed to for updates", mimeType: "text/plain"),
-            Resource(name: "Template Resource", uri: "test://template/{id}", description: "A resource template with URI parameters", mimeType: "text/plain"),
+        ])
+    }
+
+    // `resources/templates/list` had no handler at all, so it answered -32601 while
+    // the `resources` capability was advertised. The template that used to be listed
+    // among the concrete resources lives here: `test://template/{id}` is a URI
+    // TEMPLATE and fails the `format: "uri"` check that ListResourcesResult applies.
+    await server.withMethodHandler(ListResourceTemplates.self) { _ in
+        .init(templates: [
+            Resource.Template(
+                uriTemplate: "test://template/{id}",
+                name: "Template Resource",
+                description: "A resource template with URI parameters",
+                mimeType: "text/plain")
         ])
     }
 
@@ -397,19 +419,19 @@ func createConformanceServer(state: ServerState, transport: StatefulHTTPServerTr
                 let id = String(params.uri.dropFirst("test://template/".count))
                 return .init(contents: [.text("Template resource with id: \(id)", uri: params.uri)])
             }
-            return .init(contents: [.text("Resource not found: \(params.uri)", uri: params.uri)])
+            // SEP-2164: an unreadable resource is a JSON-RPC error carrying the URI in
+            // `data`, so a client can tell WHICH resource failed. Returning a
+            // successful result whose text says "not found" is indistinguishable from
+            // a resource whose content happens to be that sentence.
+            throw MCPError.serverError(
+                code: -32002,
+                message: "Resource not found: \(params.uri)")
         }
     }
 
-    await server.withMethodHandler(ResourceSubscribe.self) { params in
-        await state.subscribe(to: params.uri)
-        return Empty()
-    }
-
-    await server.withMethodHandler(ResourceUnsubscribe.self) { params in
-        await state.unsubscribe(from: params.uri)
-        return Empty()
-    }
+    // No `resources/subscribe` handler: a client names the URIs it wants in the
+    // `resourceSubscriptions` filter of a `subscriptions/listen` request, which the
+    // SDK answers itself.
 
     // Prompts
     await server.withMethodHandler(ListPrompts.self) { _ in
@@ -418,10 +440,16 @@ func createConformanceServer(state: ServerState, transport: StatefulHTTPServerTr
             Prompt(name: "test_prompt_with_arguments", description: "A prompt that accepts arguments", arguments: [Prompt.Argument(name: "arg1", description: "First test argument", required: true), Prompt.Argument(name: "arg2", description: "Second test argument", required: true)]),
             Prompt(name: "test_prompt_with_embedded_resource", description: "A prompt that includes embedded resources", arguments: [Prompt.Argument(name: "resourceUri", description: "URI of the resource to embed", required: true)]),
             Prompt(name: "test_prompt_with_image", description: "A prompt with image content"),
+            Prompt(
+                name: "test_input_required_result_prompt",
+                description: "A prompt that elicits its context before it can be built"),
         ])
     }
 
     await server.withMethodHandler(GetPrompt.self) { params in
+        if params.name == "test_input_required_result_prompt" {
+            return try MRTRFixtures.prompt(answers: Server.currentHandlerContext?.inputResponses)
+        }
         switch params.name {
         case "test_simple_prompt":
             return .init(description: "Simple prompt response", messages: [.user(.text(text: "This is a simple prompt for testing."))])
@@ -445,11 +473,9 @@ func createConformanceServer(state: ServerState, transport: StatefulHTTPServerTr
         }
     }
 
-    await server.withMethodHandler(SetLoggingLevel.self) { _ in
-        // Accept any logging level (debug, info, notice, warning, error, critical, alert, emergency)
-        // For conformance testing, we just accept it without doing anything
-        return Empty()
-    }
+    // No `logging/setLevel` handler: the level arrives per request in
+    // `_meta["io.modelcontextprotocol/logLevel"]`, and its absence means no log
+    // notifications may be sent for that request at all.
 
     await server.withMethodHandler(Complete.self) { _ in
         return .init(completion: .init(values: []))
@@ -490,19 +516,22 @@ struct MCPHTTPServer {
             configuration: .init(
                 host: "127.0.0.1",
                 port: port,
-                endpoint: "/mcp",
-                retryInterval: 1000
+                endpoint: "/mcp"
             ),
             validationPipeline: StandardValidationPipeline(validators: [
                 OriginValidator.localhost(port: port),
-                AcceptHeaderValidator(mode: .sseRequired),
+                // `.jsonOnly`: this revision answers an ordinary request with a single
+                // JSON object. Only `subscriptions/listen` streams, and a client that
+                // opens one sends its own Accept.
+                AcceptHeaderValidator(mode: .jsonOnly),
                 ContentTypeValidator(),
+                RemovedMethodValidator(),
+                RequestMetaValidator(),
                 ProtocolVersionValidator(),
-                SessionValidator(),
+                HeaderMirrorValidator(),
             ]),
-            serverFactory: { sessionID, transport in
-                logger.debug("Creating server for session", metadata: ["sessionID": "\(sessionID)"])
-                return await createConformanceServer(state: state, transport: transport)
+            serverFactory: { _ in
+                await createConformanceServer(state: state)
             },
             logger: logger
         )

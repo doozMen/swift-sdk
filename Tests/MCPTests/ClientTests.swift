@@ -12,20 +12,23 @@ struct ClientTests {
 
         #expect(await transport.isConnected == false)
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -34,10 +37,10 @@ struct ClientTests {
 
         let result = try await client.connect(transport: transport)
         #expect(await transport.isConnected == true)
-        #expect(result.protocolVersion == Version.latest)
+        #expect(result.supportedVersions == [Version.current])
         await client.disconnect()
         #expect(await transport.isConnected == false)
-        initTask.cancel()
+        discoverTask.cancel()
     }
 
     @Test(
@@ -53,40 +56,43 @@ struct ClientTests {
 
         if let lastMessage = await transport.sentMessages.last,
             let data = lastMessage.data(using: .utf8),
-            let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+            let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
         {
-            // Create a valid initialize response
-            let response = Initialize.response(
+            // Prime a valid discovery response
+            let response = Discover.response(
                 id: request.id,
                 result: .init(
-                    protocolVersion: Version.latest,
                     capabilities: .init(),
-                    serverInfo: .init(name: "TestServer", version: "1.0"),
-                    instructions: nil
-                )
+                    instructions: nil,
+                    _meta: .object([
+                        MCP20.MetaKey.serverInfo: .object([
+                            "name": .string("TestServer"), "version": .string("1.0"),
+                        ])
+                    ])
+                    )
             )
 
             try await transport.queue(response: response)
 
             // Now complete the connect call which will automatically initialize
             let result = try await client.connect(transport: transport)
-            #expect(result.protocolVersion == Version.latest)
-            #expect(result.serverInfo.name == "TestServer")
-            #expect(result.serverInfo.version == "1.0")
+            #expect(result.supportedVersions == [Version.current])
+            #expect(result.serverInfo?.name == "TestServer")
+            #expect(result.serverInfo?.version == "1.0")
 
             // Small delay to ensure message loop is started
             try await Task.sleep(for: .milliseconds(10))
 
             // Create a task for the ping
             let pingTask = Task {
-                try await client.ping()
+                _ = try await client.discover()
             }
 
             // Give it a moment to send the request
             try await Task.sleep(for: .milliseconds(10))
 
             #expect(await transport.sentMessages.count == 2)  // Initialize + Ping
-            #expect(await transport.sentMessages.last?.contains(Ping.name) == true)
+            #expect(await transport.sentMessages.last?.contains(Discover.name) == true)
 
             // Cancel the ping task
             pingTask.cancel()
@@ -122,20 +128,23 @@ struct ClientTests {
         let transport = MockTransport()
         let client = Client(name: "TestClient", version: "1.0")
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -145,14 +154,16 @@ struct ClientTests {
         // Connect first without failure
         try await client.connect(transport: transport)
         try await Task.sleep(for: .milliseconds(10))
-        initTask.cancel()
+        discoverTask.cancel()
 
         // Now set the transport to fail sends
         await transport.setFailSend(true)
 
         do {
-            try await client.ping()
-            #expect(Bool(false), "Expected ping to fail")
+            // `ping` is gone; `server/discover` is the cheapest protocol round trip
+            // left, and it exercises the same send path this test is about.
+            _ = try await client.discover()
+            #expect(Bool(false), "Expected the request to fail")
         } catch let error as MCPError {
             if case MCPError.transportError = error {
                 #expect(Bool(true))
@@ -172,20 +183,23 @@ struct ClientTests {
         let config = Client.Configuration.strict
         let client = Client(name: "TestClient", version: "1.0", configuration: config)
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -215,7 +229,7 @@ struct ClientTests {
 
         // Cancel the task if it's still running
         promptsTask.cancel()
-        initTask.cancel()
+        discoverTask.cancel()
 
         // Disconnect client
         await client.disconnect()
@@ -228,20 +242,23 @@ struct ClientTests {
         let config = Client.Configuration.default
         let client = Client(name: "TestClient", version: "1.0", configuration: config)
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -251,7 +268,7 @@ struct ClientTests {
         try await client.connect(transport: transport)
 
         // Make sure init task is complete
-        initTask.cancel()
+        discoverTask.cancel()
 
         // Wait a bit for any setup to complete
         try await Task.sleep(for: .milliseconds(10))
@@ -319,20 +336,23 @@ struct ClientTests {
         let transport = MockTransport()
         let client = Client(name: "TestClient", version: "1.0")
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -341,21 +361,22 @@ struct ClientTests {
 
         try await client.connect(transport: transport)
         try await Task.sleep(for: .milliseconds(10))  // Allow connection tasks
-        initTask.cancel()
+        discoverTask.cancel()
 
-        let request1 = Ping.request()
-        let request2 = Ping.request()
-        nonisolated(unsafe) var resultTask1: Task<Ping.Result, Swift.Error>?
-        nonisolated(unsafe) var resultTask2: Task<Ping.Result, Swift.Error>?
+        let request1 = Discover.request(.init())
+        let request2 = Discover.request(.init())
+        nonisolated(unsafe) var resultTask1: Task<Discover.Result, Swift.Error>?
+        nonisolated(unsafe) var resultTask2: Task<Discover.Result, Swift.Error>?
 
         try await client.withBatch { batch in
             resultTask1 = try await batch.addRequest(request1)
             resultTask2 = try await batch.addRequest(request2)
         }
 
-        // Check if batch message was sent (after initialize and initialized notification)
+        // Two messages, not three: `connect` sends ONE request (server/discover) and
+        // there is no `notifications/initialized` to follow it.
         let sentMessages = await transport.sentMessages
-        #expect(sentMessages.count == 3)  // Initialize request + Initialized notification + Batch
+        #expect(sentMessages.count == 2)  // discover request + batch
 
         guard let batchData = sentMessages.last?.data(using: .utf8) else {
             #expect(Bool(false), "Failed to get batch data")
@@ -367,13 +388,15 @@ struct ClientTests {
         let sentRequests = try decoder.decode([AnyRequest].self, from: batchData)
         #expect(sentRequests.count == 2)
         #expect(sentRequests.first?.id == request1.id)
-        #expect(sentRequests.first?.method == Ping.name)
+        #expect(sentRequests.first?.method == Discover.name)
         #expect(sentRequests.last?.id == request2.id)
-        #expect(sentRequests.last?.method == Ping.name)
+        #expect(sentRequests.last?.method == Discover.name)
 
         // Prepare batch response
-        let response1 = Response<Ping>(id: request1.id, result: .init())
-        let response2 = Response<Ping>(id: request2.id, result: .init())
+        let response1 = Response<Discover>(
+            id: request1.id, result: .init(capabilities: .init()))
+        let response2 = Response<Discover>(
+            id: request2.id, result: .init(capabilities: .init()))
         let anyResponse1 = try AnyResponse(response1)
         let anyResponse2 = try AnyResponse(response2)
 
@@ -399,20 +422,23 @@ struct ClientTests {
         let transport = MockTransport()
         let client = Client(name: "TestClient", version: "1.0")
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -421,25 +447,26 @@ struct ClientTests {
 
         try await client.connect(transport: transport)
         try await Task.sleep(for: .milliseconds(10))
-        initTask.cancel()
+        discoverTask.cancel()
 
-        let request1 = Ping.request()  // Success
-        let request2 = Ping.request()  // Error
+        let request1 = Discover.request(.init())  // Success
+        let request2 = Discover.request(.init())  // Error
 
-        nonisolated(unsafe) var resultTasks: [Task<Ping.Result, Swift.Error>] = []
+        nonisolated(unsafe) var resultTasks: [Task<Discover.Result, Swift.Error>] = []
 
         try await client.withBatch { batch in
             resultTasks.append(try await batch.addRequest(request1))
             resultTasks.append(try await batch.addRequest(request2))
         }
 
-        // Check if batch message was sent (after initialize and initialized notification)
-        #expect(await transport.sentMessages.count == 3)  // Initialize request + Initialized notification + Batch
+        // Two, not three: `connect` sends only server/discover, and there is no
+        // `notifications/initialized` in this revision.
+        #expect(await transport.sentMessages.count == 2)  // discover request + batch
 
         // Prepare batch response (success for 1, error for 2)
-        let response1 = Response<Ping>(id: request1.id, result: .init())
+        let response1 = Response<Discover>(id: request1.id, result: .init(capabilities: .init()))
         let error = MCPError.internalError("Simulated batch error")
-        let response2 = Response<Ping>(id: request2.id, error: error)
+        let response2 = Response<Discover>(id: request2.id, error: error)
         let anyResponse1 = try AnyResponse(response1)
         let anyResponse2 = try AnyResponse(response2)
 
@@ -479,20 +506,23 @@ struct ClientTests {
         let transport = MockTransport()
         let client = Client(name: "TestClient", version: "1.0")
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -501,15 +531,16 @@ struct ClientTests {
 
         try await client.connect(transport: transport)
         try await Task.sleep(for: .milliseconds(10))
-        initTask.cancel()
+        discoverTask.cancel()
 
         // Call withBatch but don't add any requests
         try await client.withBatch { _ in
             // No requests added
         }
 
-        // Check that only initialize message and initialized notification were sent
-        #expect(await transport.sentMessages.count == 2)  // Initialize request + Initialized notification
+        // Only the server/discover request `connect` sent. An empty batch puts nothing
+        // on the wire, and there is no `notifications/initialized` any more.
+        #expect(await transport.sentMessages.count == 1)
 
         await client.disconnect()
     }
@@ -519,20 +550,23 @@ struct ClientTests {
         let transport = MockTransport()
         let client = Client(name: "TestClient", version: "1.0")
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -541,25 +575,26 @@ struct ClientTests {
 
         try await client.connect(transport: transport)
         try await Task.sleep(for: .milliseconds(10))
-        initTask.cancel()
+        discoverTask.cancel()
 
-        // Create a test notification
-        let notification = InitializedNotification.message()
+        // `notifications/initialized` went with the handshake, so the notification
+        // under test is one that still exists in this revision.
+        let notification = CancelledNotification.message(
+            .init(requestId: .string("probe"), reason: "test"))
         try await client.notify(notification)
 
-        // Verify notification was sent (in addition to initialize and initialized notification)
-        #expect(await transport.sentMessages.count == 3)  // Initialize request + Initialized notification + Custom notification
+        // Two: the discover request `connect` sent, plus this notification.
+        #expect(await transport.sentMessages.count == 2)
 
         if let sentMessage = await transport.sentMessages.last,
             let data = sentMessage.data(using: .utf8)
         {
 
-            // Decode as Message<InitializedNotification>
             let decoder = JSONDecoder()
             do {
                 let decodedNotification = try decoder.decode(
-                    Message<InitializedNotification>.self, from: data)
-                #expect(decodedNotification.method == InitializedNotification.name)
+                    Message<CancelledNotification>.self, from: data)
+                #expect(decodedNotification.method == CancelledNotification.name)
             } catch {
                 #expect(Bool(false), "Failed to decode notification: \(error)")
             }
@@ -576,24 +611,27 @@ struct ClientTests {
         let client = Client(name: "TestClient", version: "1.0")
 
         // Create a task for initialize
-        let initTask = Task {
+        let discoverTask = Task {
             // Queue a response for the initialize request
             try await Task.sleep(for: .milliseconds(10))  // Wait for request to be sent
 
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
 
-                // Create a valid initialize response
-                let response = Initialize.response(
+                // Prime a valid discovery response
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
-                    )
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
+                        )
                 )
 
                 try await transport.queue(response: response)
@@ -613,8 +651,8 @@ struct ClientTests {
                         do {
                             let decoder = JSONDecoder()
                             let decodedNotification = try decoder.decode(
-                                Message<InitializedNotification>.self, from: notificationData)
-                            #expect(decodedNotification.method == InitializedNotification.name)
+                                Message<CancelledNotification>.self, from: notificationData)
+                            #expect(decodedNotification.method == CancelledNotification.name)
                         } catch {
                             #expect(Bool(false), "Failed to decode notification: \(error)")
                         }
@@ -632,12 +670,12 @@ struct ClientTests {
         // Wait with timeout
         let timeoutTask = Task {
             try await Task.sleep(for: .seconds(1))
-            initTask.cancel()
+            discoverTask.cancel()
         }
 
         // Wait for the task to complete
         do {
-            _ = try await initTask.value
+            _ = try await discoverTask.value
         } catch is CancellationError {
             #expect(Bool(false), "Test timed out")
         } catch {
@@ -654,20 +692,23 @@ struct ClientTests {
         let transport = MockTransport()
         let client = Client(name: "TestClient", version: "1.0")
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -676,23 +717,22 @@ struct ClientTests {
 
         try await client.connect(transport: transport)
         try await Task.sleep(for: .milliseconds(10))
-        initTask.cancel()
+        discoverTask.cancel()
 
         // Set up the transport to fail sends from the start
         await transport.setFailSend(true)
 
-        // Create a ping request to get the ID
-        let request = Ping.request()
+        // A request whose id we can queue a response for
+        let request = Discover.request(.init())
 
-        // Create a response for the request and queue it immediately
-        let response = Response<Ping>(id: request.id, result: .init())
+        let response = Response<Discover>(id: request.id, result: .init(capabilities: .init()))
         let anyResponse = try AnyResponse(response)
         try await transport.queue(response: anyResponse)
 
         // Now attempt to send the request - this should fail due to send error
         // but the response handler might also try to process the queued response
         do {
-            _ = try await client.ping()
+            _ = try await client.discover()
             #expect(Bool(false), "Expected send to fail")
         } catch let error as MCPError {
             if case .transportError = error {
@@ -715,20 +755,23 @@ struct ClientTests {
         let transport = MockTransport()
         let client = Client(name: "TestClient", version: "1.0")
 
-        // Set up a task to handle the initialize response
-        let initTask = Task {
+        // Prime the discovery response `connect` now asks for (there is no handshake)
+        let discoverTask = Task {
             try await Task.sleep(for: .milliseconds(10))
             if let lastMessage = await transport.sentMessages.last,
                 let data = lastMessage.data(using: .utf8),
-                let request = try? JSONDecoder().decode(Request<Initialize>.self, from: data)
+                let request = try? JSONDecoder().decode(Request<Discover>.self, from: data)
             {
-                let response = Initialize.response(
+                let response = Discover.response(
                     id: request.id,
                     result: .init(
-                        protocolVersion: Version.latest,
                         capabilities: .init(),
-                        serverInfo: .init(name: "TestServer", version: "1.0"),
-                        instructions: nil
+                        instructions: nil,
+                        _meta: .object([
+                            MCP20.MetaKey.serverInfo: .object([
+                                "name": .string("TestServer"), "version": .string("1.0"),
+                            ])
+                        ])
                     )
                 )
                 try await transport.queue(response: response)
@@ -737,13 +780,12 @@ struct ClientTests {
 
         try await client.connect(transport: transport)
         try await Task.sleep(for: .milliseconds(10))
-        initTask.cancel()
+        discoverTask.cancel()
 
-        // Create a ping request to get the ID
-        let request = Ping.request()
+        // A request whose id we can queue a response for
+        let request = Discover.request(.init())
 
-        // Create a response for the request and queue it immediately
-        let response = Response<Ping>(id: request.id, result: .init())
+        let response = Response<Discover>(id: request.id, result: .init(capabilities: .init()))
         let anyResponse = try AnyResponse(response)
         try await transport.queue(response: anyResponse)
 
@@ -753,7 +795,7 @@ struct ClientTests {
         // Now attempt to send the request
         // The response might be processed before the send error occurs
         do {
-            _ = try await client.ping()
+            _ = try await client.discover()
             // In this case, the response handler won the race and the request succeeded
             #expect(Bool(true), "Response handler won the race - request succeeded")
         } catch let error as MCPError {

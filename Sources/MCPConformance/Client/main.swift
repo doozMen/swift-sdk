@@ -397,8 +397,8 @@ func runInitializeScenario(_ args: [String]) async throws {
     // Connect
     let initResult = try await client.connect(transport: transport)
     logger.debug("Successfully connected to MCP server", metadata: [
-        "serverName": "\(initResult.serverInfo.name)",
-        "serverVersion": "\(initResult.serverInfo.version)"
+        "serverName": "\(initResult.serverInfo?.name ?? "unknown")",
+        "serverVersion": "\(initResult.serverInfo?.version ?? "unknown")"
     ])
 
     // List tools
@@ -499,8 +499,8 @@ func runSSEScenario(_ args: [String]) async throws {
     // Connect - this will start the SSE stream in the background
     let initResult = try await client.connect(transport: transport)
     logger.debug("Successfully connected to MCP server", metadata: [
-        "serverName": "\(initResult.serverInfo.name)",
-        "serverVersion": "\(initResult.serverInfo.version)"
+        "serverName": "\(initResult.serverInfo?.name ?? "unknown")",
+        "serverVersion": "\(initResult.serverInfo?.version ?? "unknown")"
     ])
 
     // Give the GET SSE stream time to establish
@@ -647,8 +647,8 @@ func runDefaultScenario(_ args: [String]) async throws {
     // Connect
     let initResult = try await client.connect(transport: transport)
     logger.debug("Successfully connected to MCP server", metadata: [
-        "serverName": "\(initResult.serverInfo.name)",
-        "serverVersion": "\(initResult.serverInfo.version)"
+        "serverName": "\(initResult.serverInfo?.name ?? "unknown")",
+        "serverVersion": "\(initResult.serverInfo?.version ?? "unknown")"
     ])
 
     // Disconnect

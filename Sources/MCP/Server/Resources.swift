@@ -6,7 +6,7 @@ import Foundation
 /// such as files, database schemas, or application-specific information.
 /// Each resource is uniquely identified by a URI.
 ///
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/resources/
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/server/resources/
 public struct Resource: Hashable, Codable, Sendable {
     /// The resource name
     public var name: String
@@ -248,7 +248,7 @@ public struct Resource: Hashable, Codable, Sendable {
 // MARK: -
 
 /// To discover available resources, clients send a `resources/list` request.
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/resources/#listing-resources
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/server/resources/#listing-resources
 public enum ListResources: Method {
     public static let name: String = "resources/list"
 
@@ -265,6 +265,18 @@ public enum ListResources: Method {
     }
 
     public struct Result: Hashable, Codable, Sendable {
+        /// What kind of result this is (MCP 2026-07-28, REQUIRED on the wire).
+        ///
+        /// **Decode-only, deliberately.** It is absent from `encode(to:)` because the
+        /// server stamps it once at the dispatch seam (``ResultEnvelope/stamp``), where
+        /// it cannot be forgotten for one method out of eight. Reading it, though, has
+        /// to happen HERE: a keyed container silently ignores unknown keys, so without
+        /// this property a peer's `input_required` result would decode as a perfectly
+        /// valid `complete` one with empty content — no throw, no log, wrong answer.
+        ///
+        /// Defaulted so no caller has to pass it and no existing construction breaks.
+        public var resultType: ResultType = .complete
+
         public let resources: [Resource]
         public let nextCursor: String?
         public var _meta: Metadata?
@@ -280,7 +292,7 @@ public enum ListResources: Method {
         }
 
         private enum CodingKeys: String, CodingKey, CaseIterable {
-            case resources, nextCursor, _meta
+            case resources, nextCursor, _meta, resultType
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -292,6 +304,7 @@ public enum ListResources: Method {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            resultType = try container.decodeIfPresent(ResultType.self, forKey: .resultType) ?? .complete
             resources = try container.decode([Resource].self, forKey: .resources)
             nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
             _meta = try container.decodeIfPresent(Metadata.self, forKey: ._meta)
@@ -300,7 +313,7 @@ public enum ListResources: Method {
 }
 
 /// To retrieve resource contents, clients send a `resources/read` request:
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/resources/#reading-resources
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/server/resources/#reading-resources
 public enum ReadResource: Method {
     public static let name: String = "resources/read"
 
@@ -313,6 +326,18 @@ public enum ReadResource: Method {
     }
 
     public struct Result: Hashable, Codable, Sendable {
+        /// What kind of result this is (MCP 2026-07-28, REQUIRED on the wire).
+        ///
+        /// **Decode-only, deliberately.** It is absent from `encode(to:)` because the
+        /// server stamps it once at the dispatch seam (``ResultEnvelope/stamp``), where
+        /// it cannot be forgotten for one method out of eight. Reading it, though, has
+        /// to happen HERE: a keyed container silently ignores unknown keys, so without
+        /// this property a peer's `input_required` result would decode as a perfectly
+        /// valid `complete` one with empty content — no throw, no log, wrong answer.
+        ///
+        /// Defaulted so no caller has to pass it and no existing construction breaks.
+        public var resultType: ResultType = .complete
+
         public let contents: [Resource.Content]
         /// Optional metadata about this result
         public var _meta: Metadata?
@@ -326,7 +351,7 @@ public enum ReadResource: Method {
         }
 
         private enum CodingKeys: String, CodingKey, CaseIterable {
-            case contents, _meta
+            case contents, _meta, resultType
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -337,6 +362,7 @@ public enum ReadResource: Method {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            resultType = try container.decodeIfPresent(ResultType.self, forKey: .resultType) ?? .complete
             contents = try container.decode([Resource.Content].self, forKey: .contents)
             _meta = try container.decodeIfPresent(Metadata.self, forKey: ._meta)
         }
@@ -344,7 +370,7 @@ public enum ReadResource: Method {
 }
 
 /// To discover available resource templates, clients send a `resources/templates/list` request.
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/resources/#resource-templates
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/server/resources/#resource-templates
 public enum ListResourceTemplates: Method {
     public static let name: String = "resources/templates/list"
 
@@ -361,6 +387,18 @@ public enum ListResourceTemplates: Method {
     }
 
     public struct Result: Hashable, Codable, Sendable {
+        /// What kind of result this is (MCP 2026-07-28, REQUIRED on the wire).
+        ///
+        /// **Decode-only, deliberately.** It is absent from `encode(to:)` because the
+        /// server stamps it once at the dispatch seam (``ResultEnvelope/stamp``), where
+        /// it cannot be forgotten for one method out of eight. Reading it, though, has
+        /// to happen HERE: a keyed container silently ignores unknown keys, so without
+        /// this property a peer's `input_required` result would decode as a perfectly
+        /// valid `complete` one with empty content — no throw, no log, wrong answer.
+        ///
+        /// Defaulted so no caller has to pass it and no existing construction breaks.
+        public var resultType: ResultType = .complete
+
         public let templates: [Resource.Template]
         public let nextCursor: String?
         /// Optional metadata about this result
@@ -377,7 +415,7 @@ public enum ListResourceTemplates: Method {
         }
 
         private enum CodingKeys: String, CodingKey, CaseIterable {
-            case templates = "resourceTemplates"
+            case templates = "resourceTemplates", resultType
             case nextCursor
             case _meta
         }
@@ -391,6 +429,7 @@ public enum ListResourceTemplates: Method {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            resultType = try container.decodeIfPresent(ResultType.self, forKey: .resultType) ?? .complete
             templates = try container.decode([Resource.Template].self, forKey: .templates)
             nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
             _meta = try container.decodeIfPresent(Metadata.self, forKey: ._meta)
@@ -399,39 +438,20 @@ public enum ListResourceTemplates: Method {
 }
 
 /// When the list of available resources changes, servers that declared the listChanged capability SHOULD send a notification.
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/resources/#list-changed-notification
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/server/resources/#list-changed-notification
 public struct ResourceListChangedNotification: Notification {
     public static let name: String = "notifications/resources/list_changed"
 
     public typealias Parameters = Empty
 }
 
-/// Clients can subscribe to specific resources and receive notifications when they change.
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/resources/#subscriptions
-public enum ResourceSubscribe: Method {
-    public static let name: String = "resources/subscribe"
-
-    public struct Parameters: Hashable, Codable, Sendable {
-        public let uri: String
-    }
-
-    public typealias Result = Empty
-}
-
-/// Sent from the client to request cancellation of resources/updated notifications from the server. This should follow a previous resources/subscribe request.
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-06-18/schema#unsubscriberequest
-public enum ResourceUnsubscribe: Method {
-    public static let name: String = "resources/unsubscribe"
-
-    public struct Parameters: Hashable, Codable, Sendable {
-        public let uri: String
-    }
-
-    public typealias Result = Empty
-}
+// `resources/subscribe` and `resources/unsubscribe` were removed in MCP 2026-07-28.
+// A client now names the URIs it wants updates for in the `resourceSubscriptions`
+// filter of a `subscriptions/listen` request, which also carries the stream those
+// updates arrive on. See ``SubscriptionsListen``.
 
 /// When a resource changes, servers that declared the updated capability SHOULD send a notification to subscribed clients.
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/resources/#subscriptions
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/server/resources/#subscriptions
 public struct ResourceUpdatedNotification: Notification {
     public static let name: String = "notifications/resources/updated"
 

@@ -286,6 +286,18 @@ public enum ListPrompts: Method {
     }
 
     public struct Result: Hashable, Codable, Sendable {
+        /// What kind of result this is (MCP 2026-07-28, REQUIRED on the wire).
+        ///
+        /// **Decode-only, deliberately.** It is absent from `encode(to:)` because the
+        /// server stamps it once at the dispatch seam (``ResultEnvelope/stamp``), where
+        /// it cannot be forgotten for one method out of eight. Reading it, though, has
+        /// to happen HERE: a keyed container silently ignores unknown keys, so without
+        /// this property a peer's `input_required` result would decode as a perfectly
+        /// valid `complete` one with empty content — no throw, no log, wrong answer.
+        ///
+        /// Defaulted so no caller has to pass it and no existing construction breaks.
+        public var resultType: ResultType = .complete
+
         public let prompts: [Prompt]
         public let nextCursor: String?
         public var _meta: Metadata?
@@ -301,7 +313,7 @@ public enum ListPrompts: Method {
         }
 
         private enum CodingKeys: String, CodingKey, CaseIterable {
-            case prompts, nextCursor, _meta
+            case prompts, nextCursor, _meta, resultType
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -313,6 +325,7 @@ public enum ListPrompts: Method {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            resultType = try container.decodeIfPresent(ResultType.self, forKey: .resultType) ?? .complete
             prompts = try container.decode([Prompt].self, forKey: .prompts)
             nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
             _meta = try container.decodeIfPresent(Metadata.self, forKey: ._meta)
@@ -337,6 +350,18 @@ public enum GetPrompt: Method {
     }
 
     public struct Result: Hashable, Codable, Sendable {
+        /// What kind of result this is (MCP 2026-07-28, REQUIRED on the wire).
+        ///
+        /// **Decode-only, deliberately.** It is absent from `encode(to:)` because the
+        /// server stamps it once at the dispatch seam (``ResultEnvelope/stamp``), where
+        /// it cannot be forgotten for one method out of eight. Reading it, though, has
+        /// to happen HERE: a keyed container silently ignores unknown keys, so without
+        /// this property a peer's `input_required` result would decode as a perfectly
+        /// valid `complete` one with empty content — no throw, no log, wrong answer.
+        ///
+        /// Defaulted so no caller has to pass it and no existing construction breaks.
+        public var resultType: ResultType = .complete
+
         public let description: String?
         public let messages: [Prompt.Message]
         /// Optional metadata about this result
@@ -353,7 +378,7 @@ public enum GetPrompt: Method {
         }
 
         private enum CodingKeys: String, CodingKey, CaseIterable {
-            case description, messages, _meta
+            case description, messages, _meta, resultType
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -365,6 +390,7 @@ public enum GetPrompt: Method {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            resultType = try container.decodeIfPresent(ResultType.self, forKey: .resultType) ?? .complete
             description = try container.decodeIfPresent(String.self, forKey: .description)
             messages = try container.decode([Prompt.Message].self, forKey: .messages)
             _meta = try container.decodeIfPresent(Metadata.self, forKey: ._meta)

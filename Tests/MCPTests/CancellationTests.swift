@@ -23,9 +23,9 @@ struct CancellationTests {
         _ = try await client.connect(transport: clientTransport)
         try await Task.sleep(for: .milliseconds(50))
 
-        // Send a ping request
-        let pingRequest = Ping.request()
-        let context = try await client.send(pingRequest)
+        // Send a request we can cancel (`ping` was removed in this revision)
+        let probeRequest = Discover.request(.init())
+        let context = try await client.send(probeRequest)
 
         try await Task.sleep(for: .milliseconds(10))
 
@@ -55,21 +55,31 @@ struct CancellationTests {
         // Start server and connect client
         try await server.start(transport: serverTransport)
 
-        // Register a slow ping handler (must be after start to override default)
-        await server.withMethodHandler(Ping.self) { _ in
-            try await Task.sleep(for: .seconds(5))
-            return Empty()
-        }
         _ = try await client.connect(transport: clientTransport)
+
+        // A slow handler to cancel. It replaces the default `server/discover` handler,
+        // which is the cheapest surviving request in this revision — `ping`, which this
+        // suite used to cancel, was removed.
+        // The slow handler is installed AFTER `connect`, and that ordering is
+        // load-bearing. `Client.connect` in this revision ends with
+        // `return try await discover()` — there is no `initialize`, so `server/discover`
+        // IS the connect round-trip. Registering a sleeping `Discover` handler first
+        // therefore makes CONNECT itself sleep, which is what made this suite take
+        // 15.9s against 0.130s on the pre-2.0 fork: the tests still passed, so nothing
+        // flagged it.
+        await server.withMethodHandler(Discover.self) { _ in
+            try await Task.sleep(for: .seconds(5))
+            return Discover.Result(capabilities: .init())
+        }
         try await Task.sleep(for: .milliseconds(50))
 
         // Send a request using send
-        let pingRequest = Ping.request()
-        let context = try await client.send(pingRequest)
+        let probeRequest = Discover.request(.init())
+        let context = try await client.send(probeRequest)
 
         // Server cancels the request while it's being awaited
         try await Task.sleep(for: .milliseconds(50))
-        try await server.cancelRequest(pingRequest.id, reason: "Server cancelled")
+        try await server.cancelRequest(probeRequest.id, reason: "Server cancelled")
 
         // Try to get result - should throw CancellationError
         do {
@@ -102,15 +112,18 @@ struct CancellationTests {
         try await Task.sleep(for: .milliseconds(50))
 
         // Create a request with send
-        let pingRequest = Ping.request()
-        let context: RequestContext<Ping.Result> = try await client.send(pingRequest)
+        let probeRequest = Discover.request(.init())
+        let context: RequestContext<Discover.Result> = try await client.send(probeRequest)
 
         // Verify the context has the correct requestID
-        #expect(context.requestID == pingRequest.id)
+        #expect(context.requestID == probeRequest.id)
 
-        // Await the result through the context
+        // Await the result through the context. `Discover.Result` carries real content
+        // where `Ping.Result` was `Empty`, so assert the thing that makes it a valid
+        // 2.0 result rather than comparing against a placeholder.
         let result = try await context.value
-        #expect(result == Empty())
+        #expect(result.supportedVersions == ["2026-07-28"])
+        #expect(result.resultType == .complete)
 
         await client.disconnect()
         await server.stop()
@@ -217,17 +230,25 @@ struct CancellationTests {
         // Start server and connect client
         try await server.start(transport: serverTransport)
 
-        // Register a slow handler (must be after start to override default)
-        await server.withMethodHandler(Ping.self) { _ in
-            try await Task.sleep(for: .seconds(10))
-            return Empty()
-        }
+        // Register a slow handler (must be after start to override the default)
         _ = try await client.connect(transport: clientTransport)
-        try await Task.sleep(for: .milliseconds(50))
 
-        // Send a ping request
-        let pingRequest = Ping.request()
-        let context = try await client.send(pingRequest)
+        // The slow handler is installed AFTER `connect`, and that ordering is
+        // load-bearing. `Client.connect` in this revision ends with
+        // `return try await discover()` — there is no `initialize`, so `server/discover`
+        // IS the connect round-trip. Registering a sleeping `Discover` handler first
+        // therefore makes CONNECT itself sleep, which is what made this suite take
+        // 15.9s against 0.130s on the pre-2.0 fork: the tests still passed, so nothing
+        // flagged it.
+        await server.withMethodHandler(Discover.self) { _ in
+            try await Task.sleep(for: .seconds(10))
+            return Discover.Result(capabilities: .init())
+        }
+                try await Task.sleep(for: .milliseconds(50))
+
+        // Send a request we can cancel (`ping` was removed in this revision)
+        let probeRequest = Discover.request(.init())
+        let context = try await client.send(probeRequest)
 
         // Cancel the request while it's being awaited
         try await Task.sleep(for: .milliseconds(50))

@@ -655,7 +655,7 @@ struct OAuthAuthorizationTests {
     }
 
     private func makeContext() -> HTTPValidationContext {
-        HTTPValidationContext(httpMethod: "POST", isInitializationRequest: false)
+        HTTPValidationContext(httpMethod: "POST")
     }
 
     @Test("BearerTokenValidator allows valid token with nil audience (opaque token)")

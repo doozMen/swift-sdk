@@ -255,8 +255,19 @@ public actor HTTPClientTransport: Transport {
                 request.addValue(protocolVersion, forHTTPHeaderField: HTTPHeaderName.protocolVersion)
             }
 
-            if let sessionID = sessionID {
-                request.addValue(sessionID, forHTTPHeaderField: HTTPHeaderName.sessionID)
+            // SEP-2243 routing headers, mirroring the body so an intermediary can
+            // route or authorise without parsing it. Encoded through the base64
+            // sentinel when a name is not ASCII-safe.
+            let envelope = RequestEnvelope(data)
+            if let method = envelope.method, envelope.id != nil {
+                request.addValue(
+                    MCP20.encodeHeaderValue(method), forHTTPHeaderField: HTTPHeaderName.method)
+                if MCP20.nameMirroredMethods.contains(method),
+                    let subject = Self.subject(of: envelope.params)
+                {
+                    request.addValue(
+                        MCP20.encodeHeaderValue(subject), forHTTPHeaderField: HTTPHeaderName.name)
+                }
             }
 
             if let authValue = authorizer?.authorizationHeader(for: endpoint) {
@@ -312,15 +323,6 @@ public actor HTTPClientTransport: Transport {
 
             let contentType = httpResponse.value(forHTTPHeaderField: HTTPHeaderName.contentType) ?? ""
 
-            if let newSessionID = httpResponse.value(forHTTPHeaderField: HTTPHeaderName.sessionID) {
-                let wasSessionIDNil = (self.sessionID == nil)
-                self.sessionID = newSessionID
-                if wasSessionIDNil {
-                    triggerInitialSessionIDSignal()
-                }
-                logger.debug("Session ID received", metadata: ["sessionID": "\(newSessionID)"])
-            }
-
             try processHTTPResponse(httpResponse, contentType: contentType)
             guard case 200..<300 = httpResponse.statusCode else { return }
 
@@ -343,15 +345,6 @@ public actor HTTPClientTransport: Transport {
             }
 
             let contentType = httpResponse.value(forHTTPHeaderField: HTTPHeaderName.contentType) ?? ""
-
-            if let newSessionID = httpResponse.value(forHTTPHeaderField: HTTPHeaderName.sessionID) {
-                let wasSessionIDNil = (self.sessionID == nil)
-                self.sessionID = newSessionID
-                if wasSessionIDNil {
-                    triggerInitialSessionIDSignal()
-                }
-                logger.debug("Session ID received", metadata: ["sessionID": "\(newSessionID)"])
-            }
 
             try processHTTPResponse(httpResponse, contentType: contentType)
             guard case 200..<300 = httpResponse.statusCode else { return }
@@ -595,17 +588,6 @@ public actor HTTPClientTransport: Transport {
                 request.addValue(protocolVersion, forHTTPHeaderField: HTTPHeaderName.protocolVersion)
             }
 
-            if let sessionID = sessionID {
-                request.addValue(sessionID, forHTTPHeaderField: HTTPHeaderName.sessionID)
-            }
-
-            if let lastEventID = lastEventID {
-                request.addValue(lastEventID, forHTTPHeaderField: HTTPHeaderName.lastEventID)
-                logger.info("→ Resuming SSE stream with Last-Event-ID", metadata: ["lastEventID": "\(lastEventID)"])
-            } else {
-                logger.info("→ Connecting to SSE stream (no last event ID to resume from)")
-            }
-
             if let authValue = authorizer?.authorizationHeader(for: endpoint) {
                 request.setValue(authValue, forHTTPHeaderField: HTTPHeaderName.authorization)
             }
@@ -626,15 +608,6 @@ public actor HTTPClientTransport: Transport {
                     self.streamingTask?.cancel()
                 }
                 throw MCPError.internalError("HTTP error: \(httpResponse.statusCode)")
-            }
-
-            if let newSessionID = httpResponse.value(forHTTPHeaderField: HTTPHeaderName.sessionID) {
-                let wasSessionIDNil = (self.sessionID == nil)
-                self.sessionID = newSessionID
-                if wasSessionIDNil {
-                    triggerInitialSessionIDSignal()
-                }
-                logger.debug("Session ID received", metadata: ["sessionID": "\(newSessionID)"])
             }
 
             defer { self.activeGETSessionTask = nil }
@@ -683,4 +656,18 @@ public actor HTTPClientTransport: Transport {
             return hadDataEvent
         }
     #endif
+}
+
+
+// MARK: - Body inspection
+
+extension HTTPClientTransport {
+    /// The subject a mirror header must carry: `params.name` for tools and prompts,
+    /// `params.uri` for resources.
+    static func subject(of params: Value?) -> String? {
+        guard case .object(let fields) = params else { return nil }
+        if case .string(let name) = fields["name"] { return name }
+        if case .string(let uri) = fields["uri"] { return uri }
+        return nil
+    }
 }

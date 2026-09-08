@@ -363,7 +363,12 @@ struct ProgressTests {
             }
         }
 
-        let server = Server(name: "testServer", version: "1")
+        // `tools` must be ADVERTISED: dispatch is gated on the advertised capability
+        // set in this revision, so a server that registers a CallTool handler without
+        // declaring `tools` correctly answers -32601.
+        let server = Server(
+            name: "testServer", version: "1",
+            capabilities: .init(tools: .init(listChanged: false)))
         let expectedToolCallResult = CallTool.Result(content: [.text(text: "success", annotations: nil, _meta: nil)])
         await server.withMethodHandler(CallTool.self) { params in
             if let token = params._meta?.progressToken {

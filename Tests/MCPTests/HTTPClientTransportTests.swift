@@ -214,89 +214,6 @@ import Testing
             #expect(receivedData == responseData)
         }
 
-        @Test("Send and Receive Session ID", .httpClientTransportSetup)
-        func testSendAndReceiveSessionID() async throws {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.protocolClasses = [MockURLProtocol.self]
-
-            let transport = HTTPClientTransport(
-                endpoint: testEndpoint,
-                configuration: configuration,
-                streaming: false,
-                logger: nil
-            )
-            try await transport.connect()
-
-            let messageData = #"{"jsonrpc":"2.0","method":"initialize","id":1}"#.data(using: .utf8)!
-            let newSessionID = "session-12345"
-
-            await MockURLProtocol.requestHandlerStorage.setHandler {
-                [testEndpoint] (request: URLRequest) in
-                #expect(request.value(forHTTPHeaderField: "MCP-Session-Id") == nil)
-                let response = HTTPURLResponse(
-                    url: testEndpoint, statusCode: 200, httpVersion: "HTTP/1.1",
-                    headerFields: [
-                        "Content-Type": "application/json",
-                        "MCP-Session-Id": newSessionID,
-                    ])!
-                return (response, Data())
-            }
-
-            try await transport.send(messageData)
-
-            let storedSessionID = await transport.sessionID
-            #expect(storedSessionID == newSessionID)
-        }
-
-        @Test("Send With Existing Session ID", .httpClientTransportSetup)
-        func testSendWithExistingSessionID() async throws {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.protocolClasses = [MockURLProtocol.self]
-
-            let transport = HTTPClientTransport(
-                endpoint: testEndpoint,
-                configuration: configuration,
-                streaming: false,
-                logger: nil
-            )
-            try await transport.connect()
-
-            let initialSessionID = "existing-session-abc"
-            let firstMessageData = #"{"jsonrpc":"2.0","method":"initialize","id":1}"#.data(
-                using: .utf8)!
-            let secondMessageData = #"{"jsonrpc":"2.0","method":"ping","id":2}"#.data(
-                using: .utf8)!
-
-            await MockURLProtocol.requestHandlerStorage.setHandler {
-                [testEndpoint] (request: URLRequest) in
-                #expect(request.readBody() == firstMessageData)
-                #expect(request.value(forHTTPHeaderField: "MCP-Session-Id") == nil)
-                let response = HTTPURLResponse(
-                    url: testEndpoint, statusCode: 200, httpVersion: "HTTP/1.1",
-                    headerFields: [
-                        "Content-Type": "application/json",
-                        "MCP-Session-Id": initialSessionID,
-                    ])!
-                return (response, Data())
-            }
-            try await transport.send(firstMessageData)
-            #expect(await transport.sessionID == initialSessionID)
-
-            await MockURLProtocol.requestHandlerStorage.setHandler {
-                [testEndpoint] (request: URLRequest) in
-                #expect(request.readBody() == secondMessageData)
-                #expect(request.value(forHTTPHeaderField: "MCP-Session-Id") == initialSessionID)
-
-                let response = HTTPURLResponse(
-                    url: testEndpoint, statusCode: 200, httpVersion: "HTTP/1.1",
-                    headerFields: ["Content-Type": "application/json"])!
-                return (response, Data())
-            }
-            try await transport.send(secondMessageData)
-
-            #expect(await transport.sessionID == initialSessionID)
-        }
-
         @Test("HTTP 404 Not Found Error", .httpClientTransportSetup)
         func testHTTPNotFoundError() async throws {
             let configuration = URLSessionConfiguration.ephemeral
@@ -918,65 +835,6 @@ import Testing
             await transport.disconnect()
         }
 
-        @Test("Session Expired Error (404 with Session ID)", .httpClientTransportSetup)
-        func testSessionExpiredError() async throws {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.protocolClasses = [MockURLProtocol.self]
-
-            let initialSessionID = "expired-session-xyz"
-            let firstMessageData = #"{"jsonrpc":"2.0","method":"initialize","id":1}"#.data(
-                using: .utf8)!
-            let secondMessageData = #"{"jsonrpc":"2.0","method":"ping","id":2}"#.data(
-                using: .utf8)!
-
-            // Set up the first handler BEFORE creating the transport
-            await MockURLProtocol.requestHandlerStorage.setHandler {
-                [testEndpoint, initialSessionID] (request: URLRequest) in
-                let response = HTTPURLResponse(
-                    url: testEndpoint, statusCode: 200, httpVersion: "HTTP/1.1",
-                    headerFields: [
-                        "Content-Type": "application/json",
-                        "MCP-Session-Id": initialSessionID,
-                    ])!
-                return (response, Data())
-            }
-
-            let transport = HTTPClientTransport(
-                endpoint: testEndpoint,
-                configuration: configuration,
-                streaming: false,
-                logger: nil
-            )
-            try await transport.connect()
-
-            try await transport.send(firstMessageData)
-            #expect(await transport.sessionID == initialSessionID)
-
-            // Set up the second handler for the 404 response
-            await MockURLProtocol.requestHandlerStorage.setHandler {
-                [testEndpoint, initialSessionID] (request: URLRequest) in
-                #expect(request.value(forHTTPHeaderField: "MCP-Session-Id") == initialSessionID)
-                let response = HTTPURLResponse(
-                    url: testEndpoint, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
-                return (response, Data("Not Found".utf8))
-            }
-
-            do {
-                try await transport.send(secondMessageData)
-                Issue.record("Expected send to throw session expired error")
-            } catch let error as MCPError {
-                guard case .internalError(let message) = error else {
-                    Issue.record("Expected MCPError.internalError, got \(error)")
-                    throw error
-                }
-                #expect(message?.contains("Session expired") ?? false)
-                #expect(await transport.sessionID == nil)
-            } catch {
-                Issue.record("Expected MCPError, got \(error)")
-                throw error
-            }
-        }
-
         // Skip SSE tests on platforms that don't support streaming
         #if !canImport(FoundationNetworking)
             @Test("Receive Server-Sent Event (SSE)", .httpClientTransportSetup)
@@ -1173,17 +1031,21 @@ import Testing
                             ])
                     }
 
-                    if method == "initialize" {
+                    if method == "server/discover" {
                         await tracker.setRequest(.initialize)
 
                         let requestID = json["id"] as! String
-                        let result = Initialize.Result(
-                            protocolVersion: Version.latest,
+                        let result = Discover.Result(
                             capabilities: .init(tools: .init()),
-                            serverInfo: .init(name: "Mock Server", version: "0.0.1"),
-                            instructions: nil
+                            instructions: nil,
+                            _meta: .object([
+                                MCP20.MetaKey.serverInfo: .object([
+                                    "name": .string("Mock Server"),
+                                    "version": .string("0.0.1"),
+                                ])
+                            ])
                         )
-                        let response = Initialize.response(id: .string(requestID), result: result)
+                        let response = Discover.response(id: .string(requestID), result: result)
                         let responseData = try JSONEncoder().encode(response)
 
                         let httpResponse = HTTPURLResponse(
@@ -1191,11 +1053,12 @@ import Testing
                             headerFields: ["Content-Type": "application/json"])!
                         return (httpResponse, responseData)
                     } else if method == "tools/call" {
-                        // Verify initialize was called first
+                        // `connect` calls server/discover, so it is still the first
+                        // request on the wire — but as a courtesy, not a precondition.
                         if let lastRequest = await tracker.getLastRequest(),
                             lastRequest != .initialize
                         {
-                            #expect(Bool(false), "Initialize should be called before callTool")
+                            #expect(Bool(false), "discover should be the first request")
                         }
 
                         await tracker.setRequest(.callTool)
@@ -1213,8 +1076,8 @@ import Testing
                             url: testEndpoint, statusCode: 200, httpVersion: "HTTP/1.1",
                             headerFields: ["Content-Type": "application/json"])!
                         return (httpResponse, responseData)
-                    } else if method == "notifications/initialized" {
-                        // Ignore initialized notifications
+                    } else if method == "notifications/cancelled" {
+                        // `notifications/initialized` went with the handshake.
                         let httpResponse = HTTPURLResponse(
                             url: testEndpoint, statusCode: 200, httpVersion: "HTTP/1.1",
                             headerFields: ["Content-Type": "application/json"])!
@@ -1229,10 +1092,10 @@ import Testing
                     }
                 }
 
-                // Step 1: Initialize client
-                let initResult = try await client.connect(transport: transport)
-                #expect(initResult.protocolVersion == Version.latest)
-                #expect(initResult.capabilities.tools != nil)
+                // Step 1: connect (which discovers rather than initialises)
+                let discovered = try await client.connect(transport: transport)
+                #expect(discovered.supportedVersions == [Version.current])
+                #expect(discovered.capabilities.tools != nil)
 
                 // Step 2: Call a tool
                 let toolResult = try await client.callTool(name: "calculator")

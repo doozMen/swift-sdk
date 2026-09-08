@@ -85,33 +85,46 @@ public enum HTTPResponse: Sendable {
     /// 200 OK, no body. Used for DELETE confirmation.
     case ok(headers: [String: String] = [:])
 
-    /// 200 OK with data body (typically JSON).
-    case data(Data, headers: [String: String] = [:])
+    /// A body (typically JSON) with an explicit status.
+    ///
+    /// `status` defaults to 200. It is settable because in this revision the correct
+    /// HTTP status for a JSON-RPC error can only be known after dispatch has produced
+    /// the error — `-32601` must travel as 404 — and the transport is the only layer
+    /// that can set it.
+    case data(Data, status: Int = 200, headers: [String: String] = [:])
 
     /// 200 OK with SSE streaming body.
     case stream(AsyncThrowingStream<Data, Swift.Error>, headers: [String: String] = [:])
 
     /// Error response with a JSON-RPC error body.
     /// The status code, headers, and body are derived automatically.
-    case error(statusCode: Int, MCPError, sessionID: String? = nil, extraHeaders: [String: String] = [:])
+    ///
+    /// `id` is the JSON-RPC id of the request being refused. It is not optional out of
+    /// convenience: `JSONRPCErrorResponse.id` is `string | integer` on the wire, and a
+    /// client correlating responses by id cannot match `null` to anything it sent. The
+    /// only legitimate `nil` is a body so malformed that no id could be read from it.
+    case error(
+        statusCode: Int, MCPError, id: ID? = nil, extraHeaders: [String: String] = [:])
 
     // MARK: - Computed Properties
 
     public var statusCode: Int {
         switch self {
         case .accepted: 202
-        case .ok, .data, .stream: 200
+        case .ok, .stream: 200
+        case .data(_, let status, _): status
         case .error(let code, _, _, _): code
         }
     }
 
     public var headers: [String: String] {
         switch self {
-        case .accepted(let headers), .ok(let headers), .data(_, let headers), .stream(_, let headers):
+        case .accepted(let headers), .ok(let headers), .stream(_, let headers):
             return headers
-        case .error(_, _, let sessionID, let extraHeaders):
+        case .data(_, _, let headers):
+            return headers
+        case .error(_, _, _, let extraHeaders):
             var headers: [String: String] = [HTTPHeaderName.contentType: ContentType.json]
-            if let sessionID { headers[HTTPHeaderName.sessionID] = sessionID }
             headers.merge(extraHeaders) { _, new in new }
             return headers
         }
@@ -122,16 +135,25 @@ public enum HTTPResponse: Sendable {
         switch self {
         case .accepted, .ok, .stream:
             return nil
-        case .data(let data, _):
+        case .data(let data, _, _):
             return data
-        case .error(_, let error, _, _):
+        case .error(_, let error, let id, _):
+            var errorObject: [String: Any] = [
+                "code": error.code,
+                "message": error.errorDescription ?? "Unknown error",
+            ]
+            // Some codes carry a REQUIRED `data` payload — `-32021` must name the
+            // capabilities it wants, `-32022` must name what it speaks — so the error
+            // is encoded through its own Codable rather than hand-built here.
+            if let encoded = try? JSONEncoder().encode(error),
+                let asObject = try? JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+            {
+                errorObject = asObject
+            }
             let errorBody: [String: Any] = [
                 "jsonrpc": "2.0",
-                "error": [
-                    "code": error.code,
-                    "message": error.errorDescription ?? "Unknown error",
-                ],
-                "id": NSNull(),
+                "error": errorObject,
+                "id": id.map(\.jsonValue) ?? NSNull(),
             ]
             return try? JSONSerialization.data(withJSONObject: errorBody)
         }
@@ -142,9 +164,11 @@ public enum HTTPResponse: Sendable {
 
 /// Standard header names used by the MCP Streamable HTTP transport.
 public enum HTTPHeaderName {
-    public static let sessionID = "MCP-Session-Id"
-    public static let protocolVersion = "MCP-Protocol-Version"
-    public static let lastEventID = "Last-Event-ID"
+    public static let protocolVersion = MCP20.Header.protocolVersion
+    /// Mirrors the body's `method` (SEP-2243).
+    public static let method = MCP20.Header.method
+    /// Mirrors the body's subject — `params.name` or `params.uri` (SEP-2243).
+    public static let name = MCP20.Header.name
     public static let accept = "Accept"
     public static let contentType = "Content-Type"
     public static let authorization = "Authorization"
@@ -154,6 +178,8 @@ public enum HTTPHeaderName {
     public static let cacheControl = "Cache-Control"
     public static let connection = "Connection"
     public static let allow = "Allow"
+    /// Tells nginx and friends not to buffer an SSE body (spec SHOULD).
+    public static let accelBuffering = "X-Accel-Buffering"
 }
 
 // MARK: - Content Types
@@ -230,8 +256,14 @@ public protocol HTTPContextProviding: Sendable {
 /// Classifies a raw JSON-RPC message for routing purposes.
 ///
 /// Used by transports to determine where to route outgoing messages:
-/// - Responses are routed to the originating request's stream
-/// - Notifications and server requests are routed to the standalone GET stream
+/// - Responses are routed to the exchange that is waiting for them
+/// - Notifications are routed to the `subscriptions/listen` stream they name
+///
+/// Note there is no `isInitializeRequest` here. It compared the literal string
+/// "initialize" without referencing the (now deleted) `Initialize` type, so removing
+/// the type would NOT have removed the flag — and it fed validator exemptions that
+/// let a body claiming `"method":"initialize"` skip protocol-version validation
+/// entirely. The exemption, not the handshake, was the security-relevant part.
 package enum JSONRPCMessageKind {
     case request(id: String, method: String)
     case notification(method: String)
@@ -266,14 +298,6 @@ package enum JSONRPCMessageKind {
         return false
     }
 
-    /// Whether this message is an `initialize` request.
-    package var isInitializeRequest: Bool {
-        if case .request(_, let method) = self {
-            return method == "initialize"
-        }
-        return false
-    }
-
     private static func extractID(from json: [String: Any]) -> String? {
         if let stringID = json["id"] as? String {
             return stringID
@@ -281,5 +305,18 @@ package enum JSONRPCMessageKind {
             return String(intID)
         }
         return nil
+    }
+}
+
+
+// MARK: - ID bridging
+
+extension ID {
+    /// This id as a `JSONSerialization`-compatible value, preserving string-vs-number.
+    var jsonValue: Any {
+        switch self {
+        case .string(let s): return s
+        case .number(let n): return n
+        }
     }
 }

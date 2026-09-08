@@ -850,43 +850,31 @@ struct PromptIntegrationTests {
         await client.disconnect()
     }
 
-    @Test("Non-strict mode succeeds even without server capability declaration")
-    func testPromptNonStrictCapabilities() async throws {
+    /// Replaces "Non-strict mode succeeds even without server capability declaration".
+    ///
+    /// That is now false by design, and the inversion is the point: a registered
+    /// handler whose capability was never advertised must NOT be served. It is what
+    /// keeps `server/discover` honest — advertised and dispatched are read from the
+    /// same value, so a client cannot be told a capability is absent and then be
+    /// served it anyway.
+    @Test("A registered handler whose capability was never advertised is -32601")
+    func testUndeclaredPromptsCapabilityIsRefused() async throws {
         let (clientTransport, serverTransport) = await InMemoryTransport.createConnectedPair()
-
-        // Server WITHOUT prompts capability in non-strict mode
-        let server = Server(
-            name: "NonStrictPromptTestServer",
-            version: "1.0",
-            capabilities: .init(),
-            configuration: .default
-        )
-
-        // Register list prompts handler anyway
+        let server = Server(name: "S", version: "1.0", capabilities: .init())
+        try await server.start(transport: serverTransport)
         await server.withMethodHandler(ListPrompts.self) { _ in
-            ListPrompts.Result(
-                prompts: [
-                    Prompt(name: "non_strict_test", description: "Non-strict test prompt")
-                ]
-            )
+            ListPrompts.Result(prompts: [Prompt(name: "unreachable", description: "never served")])
         }
 
-        let client = Client(
-            name: "NonStrictPromptTestClient",
-            version: "1.0",
-            configuration: .default
-        )
+        let client = Client(name: "C", version: "1.0")
+        let discovered = try await client.connect(transport: clientTransport)
+        #expect(discovered.capabilities.prompts == nil)
 
-        try await server.start(transport: serverTransport)
-        try await client.connect(transport: clientTransport)
+        await #expect(throws: MCPError.self) {
+            _ = try await client.listPrompts()
+        }
 
-        // Should succeed because client is in non-strict mode
-        let (prompts, _) = try await client.listPrompts()
-
-        #expect(prompts.count == 1)
-        #expect(prompts[0].name == "non_strict_test")
-
-        await server.stop()
         await client.disconnect()
+        await server.stop()
     }
 }

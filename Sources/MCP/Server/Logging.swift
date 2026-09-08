@@ -5,7 +5,7 @@ import Foundation
 /// minimum log levels, with servers sending notifications containing severity levels,
 /// optional logger names, and arbitrary JSON-serializable data.
 ///
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/logging/
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/
 public enum LogLevel: String, Hashable, Codable, Sendable, CaseIterable {
     /// Detailed debugging information
     case debug
@@ -25,29 +25,20 @@ public enum LogLevel: String, Hashable, Codable, Sendable, CaseIterable {
     case emergency
 }
 
-// MARK: - Set Log Level
-
-/// To configure the minimum log level, clients MAY send a `logging/setLevel` request.
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/logging/
-public enum SetLoggingLevel: Method {
-    public static let name = "logging/setLevel"
-
-    public struct Parameters: Hashable, Codable, Sendable {
-        /// The minimum log level to set
-        public let level: LogLevel
-
-        public init(level: LogLevel) {
-            self.level = level
-        }
-    }
-
-    public typealias Result = Empty
-}
+// MARK: - Log Level Selection
+//
+// `logging/setLevel` was removed in MCP 2026-07-28. A client now names the level it
+// wants per request, in `_meta["io.modelcontextprotocol/logLevel"]`, and its ABSENCE
+// means the server MUST NOT send log notifications for that request at all. Read it
+// from ``Server/currentHandlerContext``'s ``Server/HandlerContext/requestMeta``.
+//
+// The `logging` capability itself is deprecated in this revision, with the spec's
+// stated replacement being stderr over stdio or OpenTelemetry.
 
 // MARK: - Log Message Notification
 
 /// Servers send log messages using `notifications/message` notifications.
-/// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/logging/
+/// - SeeAlso: https://modelcontextprotocol.io/specification/2026-07-28/
 public struct LogMessageNotification: Notification {
     public static let name = "notifications/message"
 

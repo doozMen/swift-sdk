@@ -28,29 +28,49 @@ public protocol HTTPRequestValidator: Sendable {
 // MARK: - Validation Context
 
 /// Context provided to validators for making validation decisions.
+///
+/// In MCP 2026-07-28 a validator's job is to check the request against **itself** —
+/// headers against body, declared version against what the server speaks — so
+/// everything here comes from the one request in hand. There is deliberately no
+/// session id and no "is this the handshake" flag: neither exists any more, and
+/// keeping either would let connection state creep back in.
 public struct HTTPValidationContext: Sendable {
-    /// The HTTP method of the request (GET, POST, DELETE).
+    /// The HTTP method of the request (this revision serves POST only).
     public let httpMethod: String
 
-    /// The current session ID, if any (nil in stateless mode or before initialization).
-    public let sessionID: String?
+    /// The body's JSON-RPC id, so a refusal can echo it.
+    public let requestID: ID?
 
-    /// Whether the request body contains an `initialize` JSON-RPC request.
-    public let isInitializationRequest: Bool
+    /// The body's `method`, for the header-mirror check.
+    public let method: String?
+
+    /// The body's `params`, for the `_meta` and subject checks.
+    public let params: Value?
 
     /// The set of protocol versions this server supports.
     public let supportedProtocolVersions: Set<String>
 
     public init(
         httpMethod: String,
-        sessionID: String? = nil,
-        isInitializationRequest: Bool = false,
+        requestID: ID? = nil,
+        method: String? = nil,
+        params: Value? = nil,
         supportedProtocolVersions: Set<String> = Version.supported
     ) {
         self.httpMethod = httpMethod
-        self.sessionID = sessionID
-        self.isInitializationRequest = isInitializationRequest
+        self.requestID = requestID
+        self.method = method
+        self.params = params
         self.supportedProtocolVersions = supportedProtocolVersions
+    }
+
+    /// The body's subject: `params.name` for tools and prompts, `params.uri` for
+    /// resources — whichever the method uses.
+    public var subject: String? {
+        guard case .object(let fields) = params else { return nil }
+        if case .string(let name) = fields["name"] { return name }
+        if case .string(let uri) = fields["uri"] { return uri }
+        return nil
     }
 }
 
@@ -95,7 +115,7 @@ public struct AcceptHeaderValidator: HTTPRequestValidator {
                         .invalidRequest(
                             "Not Acceptable: Client must accept both application/json and text/event-stream"
                         ),
-                        sessionID: context.sessionID
+                        id: context.requestID
                     )
                 }
             case .jsonOnly:
@@ -105,7 +125,7 @@ public struct AcceptHeaderValidator: HTTPRequestValidator {
                         .invalidRequest(
                             "Not Acceptable: Client must accept application/json"
                         ),
-                        sessionID: context.sessionID
+                        id: context.requestID
                     )
                 }
             }
@@ -116,7 +136,7 @@ public struct AcceptHeaderValidator: HTTPRequestValidator {
                     .invalidRequest(
                         "Not Acceptable: Client must accept text/event-stream"
                     ),
-                    sessionID: context.sessionID
+                    id: context.requestID
                 )
             }
         default:
@@ -146,7 +166,7 @@ public struct ContentTypeValidator: HTTPRequestValidator {
                 .invalidRequest(
                     "Unsupported Media Type: Content-Type must be application/json"
                 ),
-                sessionID: context.sessionID
+                id: context.requestID
             )
         }
 
@@ -166,24 +186,24 @@ public struct ProtocolVersionValidator: HTTPRequestValidator {
     public init() {}
 
     public func validate(_ request: HTTPRequest, context: HTTPValidationContext) -> HTTPResponse? {
-        // Skip for initialization requests (version is in the body, not the header)
-        guard !context.isInitializationRequest else { return nil }
-
-        // Skip for non-POST methods (GET/DELETE don't carry protocol version)
-        // Actually, per spec, all subsequent requests should include it
+        // REQUIRED on every request in this revision. There is no handshake left to
+        // carry it and no earlier revision to assume, so a missing header is a
+        // header-mismatch violation rather than a licence to guess.
         guard let version = request.header(HTTPHeaderName.protocolVersion) else {
-            // Per spec: if not received, assume default version
-            return nil
+            return .error(
+                statusCode: 400,
+                .headerMismatch("\(HTTPHeaderName.protocolVersion) header is required"),
+                id: context.requestID
+            )
         }
 
         guard context.supportedProtocolVersions.contains(version) else {
-            let supported = context.supportedProtocolVersions.sorted().joined(separator: ", ")
             return .error(
                 statusCode: 400,
-                .invalidRequest(
-                    "Bad Request: Unsupported protocol version: \(version). Supported: \(supported)"
-                ),
-                sessionID: context.sessionID
+                .unsupportedProtocolVersion(
+                    requested: version,
+                    supported: context.supportedProtocolVersions.sorted()),
+                id: context.requestID
             )
         }
 
@@ -191,48 +211,103 @@ public struct ProtocolVersionValidator: HTTPRequestValidator {
     }
 }
 
-// MARK: - Session Validator
+// MARK: - Header Mirror Validator
 
-/// Validates the `Mcp-Session-Id` header for stateful transports.
+/// Enforces SEP-2243: the routing headers MUST agree with the body.
 ///
-/// - Initialization requests are exempt (no session exists yet)
-/// - Non-initialization requests must include the session ID header
-/// - The session ID must match the active session
-public struct SessionValidator: HTTPRequestValidator {
+/// This is a security boundary, not an optimisation. An intermediary may route or
+/// authorise on `Mcp-Method`/`Mcp-Name` **without parsing the body**; if the two can
+/// disagree, a proxy authorises one subject while the body executes against another.
+/// So the check is bidirectional — the header is required when the body has a subject,
+/// not merely compared when a header happens to be present.
+public struct HeaderMirrorValidator: HTTPRequestValidator {
     public init() {}
 
     public func validate(_ request: HTTPRequest, context: HTTPValidationContext) -> HTTPResponse? {
-        // Skip validation for initialization requests
-        guard !context.isInitializationRequest else { return nil }
+        // Notifications carry no id and are not routed by these headers.
+        guard let method = context.method, context.requestID != nil else { return nil }
 
-        // Non-initialization requests require an established session.
-        guard let expectedSessionID = context.sessionID else {
-            return .error(
-                statusCode: 400,
-                .invalidRequest("Bad Request: Session not initialized"),
-                sessionID: nil
-            )
+        guard let headerMethod = request.header(HTTPHeaderName.method) else {
+            return mismatch("\(HTTPHeaderName.method) header is required", context)
+        }
+        guard normalise(headerMethod) == method else {
+            return mismatch(
+                "\(HTTPHeaderName.method) header (\(headerMethod)) does not match the body method (\(method))",
+                context)
         }
 
-        let requestSessionID = request.header(HTTPHeaderName.sessionID)
-
-        guard let requestSessionID else {
-            return .error(
-                statusCode: 400,
-                .invalidRequest("Bad Request: Missing \(HTTPHeaderName.sessionID) header"),
-                sessionID: expectedSessionID
-            )
+        guard MCP20.nameMirroredMethods.contains(method) else { return nil }
+        guard let subject = context.subject else { return nil }
+        guard let headerName = request.header(HTTPHeaderName.name) else {
+            return mismatch("\(HTTPHeaderName.name) header is required for \(method)", context)
         }
-
-        guard requestSessionID == expectedSessionID else {
-            return .error(
-                statusCode: 404,
-                .invalidRequest("Not Found: Invalid or expired session ID"),
-                sessionID: expectedSessionID
-            )
+        guard normalise(headerName) == subject else {
+            return mismatch(
+                "\(HTTPHeaderName.name) header (\(headerName)) does not match the body subject (\(subject))",
+                context)
         }
-
         return nil
+    }
+
+    /// Decode the base64 sentinel and trim the surrounding whitespace an HTTP stack is
+    /// allowed to add. Trimming matters: a proxy that re-emits a header with a leading
+    /// space would otherwise turn a valid request into a 400.
+    private func normalise(_ value: String) -> String {
+        MCP20.decodeHeaderValue(value.trimmingCharacters(in: .whitespaces))
+    }
+
+    private func mismatch(_ detail: String, _ context: HTTPValidationContext) -> HTTPResponse {
+        .error(statusCode: 400, .headerMismatch(detail), id: context.requestID)
+    }
+}
+
+// MARK: - Removed Method Validator
+
+/// Refuses the methods MCP 2026-07-28 deleted, with HTTP 404 and `-32601`.
+///
+/// Answering them at all is the backward compatibility a forward-only revision exists
+/// to end: a client that got a result would have no way to know it was talking to the
+/// wrong protocol. 404 is what distinguishes "that method is gone" from the 400 that
+/// means "your request was malformed".
+///
+/// Position in the pipeline is load-bearing — see the comment at the default pipeline
+/// in ``StatelessHTTPServerTransport``. Origin must be validated first; `_meta` must be
+/// validated after.
+public struct RemovedMethodValidator: HTTPRequestValidator {
+    public init() {}
+
+    public func validate(_ request: HTTPRequest, context: HTTPValidationContext) -> HTTPResponse? {
+        guard let method = context.method, MCP20.removedMethods.contains(method) else {
+            return nil
+        }
+        return .error(
+            statusCode: 404,
+            .methodNotFound(
+                "\(method) was removed in MCP \(Version.current); this server does not downgrade"),
+            id: context.requestID
+        )
+    }
+}
+
+// MARK: - Request Meta Validator
+
+/// Enforces the per-request `_meta` envelope that replaced the handshake.
+///
+/// `io.modelcontextprotocol/protocolVersion` and `.../clientCapabilities` are REQUIRED
+/// on every request, and the version MUST equal the `MCP-Protocol-Version` header.
+public struct RequestMetaValidator: HTTPRequestValidator {
+    public init() {}
+
+    public func validate(_ request: HTTPRequest, context: HTTPValidationContext) -> HTTPResponse? {
+        // Notifications have no id; the envelope obligation is on requests.
+        guard context.requestID != nil else { return nil }
+        let header = request.header(HTTPHeaderName.protocolVersion)
+        switch RequestMeta.validating(params: context.params, headerVersion: header) {
+        case .success:
+            return nil
+        case .failure(let invalid):
+            return .error(statusCode: 400, invalid.error, id: context.requestID)
+        }
     }
 }
 
@@ -296,10 +371,14 @@ public struct OriginValidator: HTTPRequestValidator {
                 matchesPattern(host, pattern: pattern)
             }
             if !hostAllowed {
+                // The spec makes Origin validation a MUST answered with 403 and says
+                // nothing normative about Host. Answering Host with 421 was a guess
+                // that no conformance run rewards and that a caller cannot act on, so
+                // both now fail the same way.
                 return .error(
-                    statusCode: 421,
-                    .invalidRequest("Misdirected Request: Host header not allowed"),
-                    sessionID: context.sessionID
+                    statusCode: 403,
+                    .invalidRequest("Forbidden: Host header not allowed"),
+                    id: context.requestID
                 )
             }
         }
@@ -313,7 +392,7 @@ public struct OriginValidator: HTTPRequestValidator {
                 return .error(
                     statusCode: 403,
                     .invalidRequest("Forbidden: Origin not allowed"),
-                    sessionID: context.sessionID
+                    id: context.requestID
                 )
             }
         }
@@ -411,7 +490,8 @@ public enum BearerTokenValidationResult: Sendable, Equatable {
 /// - `403` with `error="insufficient_scope"` for insufficient permissions
 /// - `400` for malformed authorization requests
 ///
-/// Include this validator early in your pipeline, before `SessionValidator`, so unauthenticated
+/// Include this validator early in your pipeline, before the mirror and `_meta`
+/// validators, so unauthenticated
 /// initialization requests can return a challenge.
 ///
 /// ## Audience Validation (MUST)
@@ -507,7 +587,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
                 challengeScope: challengeScopeProvider?(request, context),
                 error: nil,
                 errorDescription: nil,
-                sessionID: context.sessionID
+                id: context.requestID
             )
         }
 
@@ -519,7 +599,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
             return .error(
                 statusCode: 400,
                 .invalidRequest("Bad Request: \(error.message)"),
-                sessionID: context.sessionID
+                id: context.requestID
             )
         }
 
@@ -531,7 +611,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
                     challengeScope: challengeScopeProvider?(request, context),
                     error: "invalid_token",
                     errorDescription: "Token has expired",
-                    sessionID: context.sessionID
+                    id: context.requestID
                 )
             }
             // Audience check — skipped for opaque tokens (audience == nil)
@@ -546,7 +626,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
                         challengeScope: challengeScopeProvider?(request, context),
                         error: "invalid_token",
                         errorDescription: "Token audience mismatch",
-                        sessionID: context.sessionID
+                        id: context.requestID
                     )
                 }
             }
@@ -557,14 +637,14 @@ public struct BearerTokenValidator: HTTPRequestValidator {
                 challengeScope: challengeScopeProvider?(request, context),
                 error: "invalid_token",
                 errorDescription: errorDescription,
-                sessionID: context.sessionID
+                id: context.requestID
             )
 
         case .insufficientScope(let requiredScopes, let errorDescription):
             return forbiddenInsufficientScopeResponse(
                 requiredScopes: requiredScopes,
                 errorDescription: errorDescription,
-                sessionID: context.sessionID
+                id: context.requestID
             )
 
         case .malformedRequest(let errorDescription):
@@ -572,7 +652,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
             return .error(
                 statusCode: 400,
                 .invalidRequest("Bad Request: \(message)"),
-                sessionID: context.sessionID
+                id: context.requestID
             )
         }
     }
@@ -581,7 +661,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
         challengeScope: Set<String>?,
         error: String?,
         errorDescription: String?,
-        sessionID: String?
+        id: ID?
     ) -> HTTPResponse {
         let challenge = makeBearerChallenge(
             resourceMetadataURL: resourceMetadataURL,
@@ -592,7 +672,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
         return .error(
             statusCode: 401,
             .invalidRequest("Unauthorized"),
-            sessionID: sessionID,
+            id: id,
             extraHeaders: [HTTPHeaderName.wwwAuthenticate: challenge]
         )
     }
@@ -600,7 +680,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
     private func forbiddenInsufficientScopeResponse(
         requiredScopes: Set<String>,
         errorDescription: String?,
-        sessionID: String?
+        id: ID?
     ) -> HTTPResponse {
         let challenge = makeBearerChallenge(
             resourceMetadataURL: resourceMetadataURL,
@@ -611,7 +691,7 @@ public struct BearerTokenValidator: HTTPRequestValidator {
         return .error(
             statusCode: 403,
             .invalidRequest("Forbidden: Insufficient scope"),
-            sessionID: sessionID,
+            id: id,
             extraHeaders: [HTTPHeaderName.wwwAuthenticate: challenge]
         )
     }

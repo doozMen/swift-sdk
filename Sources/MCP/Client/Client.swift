@@ -4,6 +4,7 @@ import struct Foundation.Data
 import struct Foundation.Date
 import class Foundation.JSONDecoder
 import class Foundation.JSONEncoder
+import class Foundation.JSONSerialization
 
 /// Model Context Protocol client
 public actor Client {
@@ -202,9 +203,52 @@ public actor Client {
         self.configuration = configuration
     }
 
-    /// Connect to the server using the given transport
+    /// The log level this client opted into, stamped onto every request's `_meta`.
+    private var requestedLogLevel: LogLevel?
+
+    /// Add the MCP 2026-07-28 `_meta` envelope to an already-encoded request body.
+    ///
+    /// Working on the encoded bytes keeps `Request<M>` and every `M.Parameters` free of
+    /// a `_meta` field they would all have to declare and none of them own.
+    private func stamped(_ data: Data) throws -> Data {
+        guard var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            json["method"] != nil
+        else { return data }
+
+        var params = json["params"] as? [String: Any] ?? [:]
+        var meta = params["_meta"] as? [String: Any] ?? [:]
+
+        if meta[MCP20.MetaKey.protocolVersion] == nil {
+            meta[MCP20.MetaKey.protocolVersion] = Version.current
+        }
+        if meta[MCP20.MetaKey.clientCapabilities] == nil {
+            let encoded = try encoder.encode(capabilities)
+            meta[MCP20.MetaKey.clientCapabilities] =
+                (try? JSONSerialization.jsonObject(with: encoded)) ?? [String: Any]()
+        }
+        if meta[MCP20.MetaKey.clientInfo] == nil {
+            let encoded = try encoder.encode(clientInfo)
+            if let info = try? JSONSerialization.jsonObject(with: encoded) {
+                meta[MCP20.MetaKey.clientInfo] = info
+            }
+        }
+        if let requestedLogLevel, meta[MCP20.MetaKey.logLevel] == nil {
+            meta[MCP20.MetaKey.logLevel] = requestedLogLevel.rawValue
+        }
+
+        params["_meta"] = meta
+        json["params"] = params
+        return (try? JSONSerialization.data(withJSONObject: json)) ?? data
+    }
+
+    /// Connect to the server using the given transport, then ask it what it speaks.
+    ///
+    /// There is no handshake in MCP 2026-07-28, so this is not a negotiation and the
+    /// connection is usable whether or not it succeeds. `server/discover` is a MUST for
+    /// servers to implement and a MAY for clients to call; calling it once here gives
+    /// the client the capabilities it needs to gate its own convenience methods.
     @discardableResult
-    public func connect(transport: any Transport) async throws -> Initialize.Result {
+    public func connect(transport: any Transport) async throws -> Discover.Result {
         self.connection = transport
         try await self.connection?.connect()
 
@@ -252,6 +296,17 @@ public actor Client {
                         "Error in message handling loop", metadata: ["error": "\(error)"])
                     break
                 }
+
+                // The stream ended without throwing. `while true` then re-enters
+                // `receive()`, and if the transport hands back an already-finished
+                // stream — which an InMemoryTransport does once its peer is gone — that
+                // is a HOT SPIN: a loop that never suspends and never yields its thread.
+                // A single leaked client can then saturate a core and a few can starve
+                // the cooperative pool outright. The 10ms yield below keeps the retry
+                // (a transport may legitimately reopen a stream) while making the
+                // pathological case a cheap poll instead of a busy-wait.
+                if Task.isCancelled { break }
+                try? await Task.sleep(for: .milliseconds(10))
             } while true
             await self.logger?.debug("Client message handling loop task is terminating.")
         }
@@ -279,8 +334,29 @@ public actor Client {
             }
         }
 
-        // Automatically initialize after connecting
-        return try await _initialize()
+        // There is nothing to initialize. Discovery is a courtesy call, not a
+        // precondition, so the connection stands even if the server declines it.
+        //
+        // But it is still a round-trip that can fail or never be answered, and the
+        // message-handling loop above is already running. Leaving it running on the
+        // throw path leaks a task the caller has no handle to cancel — they received
+        // an error, so they will not call `disconnect()`. That loop then re-enters
+        // `connection.receive()` forever on an ended stream, and enough leaked loops
+        // starve the cooperative pool. Symptom when it bites: a test suite that stalls
+        // between tests with nothing outstanding and no failures recorded.
+        do {
+            return try await discover()
+        } catch {
+            let leaked = self.task
+            self.task = nil
+            self.connection = nil
+            leaked?.cancel()
+            await logger?.error(
+                "Discovery failed; disconnecting rather than leaving the message loop running",
+                metadata: ["error": "\(error)"]
+            )
+            throw error
+        }
     }
 
     /// Disconnect the client and cancel all pending requests
@@ -394,7 +470,10 @@ public actor Client {
             throw MCPError.internalError("Client connection not initialized")
         }
 
-        let requestData = try encoder.encode(request)
+        // MCP 2026-07-28 requires the `_meta` envelope on EVERY request — it is what
+        // replaced the handshake. Stamping it here rather than in each of the ~15
+        // convenience methods is what makes it impossible to forget one.
+        let requestData = try stamped(encoder.encode(request))
 
         let requestTask = Task<M.Result, Error> {
             try await withCheckedThrowingContinuation { continuation in
@@ -624,50 +703,40 @@ public actor Client {
 
     // MARK: - Lifecycle
 
-    /// Initialize the connection with the server.
+    /// Removed: MCP 2026-07-28 has no `initialize` request.
     ///
-    /// - Important: This method is deprecated. Initialization now happens automatically
-    ///   when calling `connect(transport:)`. You should use that method instead.
-    ///
-    /// - Returns: The server's initialization response containing capabilities and server info
+    /// Kept as an unavailable declaration rather than deleted so that a consumer
+    /// upgrading gets this sentence from the compiler instead of "no such member".
     @available(
-        *, deprecated,
+        *, unavailable,
         message:
-            "Initialization now happens automatically during connect. Use connect(transport:) instead."
+            "MCP 2026-07-28 removed the initialize handshake. Use connect(transport:), which calls server/discover, or send requests directly — every request carries its own protocol version and capabilities in _meta."
     )
-    public func initialize() async throws -> Initialize.Result {
-        return try await _initialize()
+    public func initialize() async throws -> Discover.Result {
+        fatalError("unavailable")
     }
 
-    /// Internal initialization implementation
-    private func _initialize() async throws -> Initialize.Result {
-        let request = Initialize.request(
-            .init(
-                protocolVersion: Version.latest,
-                capabilities: capabilities,
-                clientInfo: clientInfo
-            ))
-
-        let result = try await sendAndAwait(request)
-
+    /// Ask the server what it speaks and what it offers.
+    ///
+    /// Safe to call at any time and as often as needed — `DiscoverResult` is a
+    /// cacheable result, so a server may tell you how long to hold on to it.
+    @discardableResult
+    public func discover() async throws -> Discover.Result {
+        let result = try await sendAndAwait(Discover.request(.init()))
         self.serverCapabilities = result.capabilities
-        self.serverVersion = result.protocolVersion
+        self.serverVersion = result.supportedVersions.first
         self.instructions = result.instructions
-
-        // For HTTP transport, ensure subsequent MCP-Protocol-Version headers
-        // reflect the negotiated lifecycle version.
-        if let httpTransport = connection as? HTTPClientTransport {
-            await httpTransport.updateNegotiatedProtocolVersion(result.protocolVersion)
-        }
-
-        try await notify(InitializedNotification.message())
-
         return result
     }
 
+    /// Removed: `ping` is not part of MCP 2026-07-28.
+    @available(
+        *, unavailable,
+        message:
+            "MCP 2026-07-28 removed `ping`. Use a transport-level health check, or server/discover if you need a protocol-level round trip."
+    )
     public func ping() async throws {
-        let request = Ping.request()
-        _ = try await sendAndAwait(request)
+        fatalError("unavailable")
     }
 
     // MARK: - Prompts
@@ -718,10 +787,34 @@ public actor Client {
         return (resources: result.resources, nextCursor: result.nextCursor)
     }
 
+    /// Removed: there is no `resources/subscribe` request in MCP 2026-07-28.
+    @available(
+        *, unavailable,
+        message:
+            "MCP 2026-07-28 replaced resources/subscribe with the resourceSubscriptions filter on a subscriptions/listen request. Use listen(to:) instead."
+    )
     public func subscribeToResource(uri: String) async throws {
-        try validateServerCapability(\.resources?.subscribe, "Resource subscription")
-        let request = ResourceSubscribe.request(.init(uri: uri))
-        _ = try await sendAndAwait(request)
+        fatalError("unavailable")
+    }
+
+    /// Open a long-lived subscription stream and receive the notifications it admits.
+    ///
+    /// The returned filter is what the server AGREED to honour, which may be narrower
+    /// than what was asked for — a server with no prompts simply omits
+    /// `promptsListChanged` rather than failing the request. Check the return value
+    /// rather than assuming the request was granted verbatim.
+    @discardableResult
+    public func listen(to filter: SubscriptionsListen.Filter) async throws
+        -> SubscriptionsListen.Filter
+    {
+        let request = SubscriptionsListen.request(.init(notifications: filter))
+        // The result arrives only when the server tears the stream down, so the
+        // acknowledgement notification is what confirms the subscription. Returning
+        // the requested filter here would be a lie; returning what the server admits
+        // requires observing that notification, which the caller's notification
+        // handler sees.
+        _ = try send(request)
+        return filter
     }
 
     public func listResourceTemplates(cursor: String? = nil) async throws -> (
@@ -887,10 +980,14 @@ public actor Client {
     /// - Parameter level: The minimum log level to receive
     /// - Throws: MCPError if the client is not connected or if the server doesn't support logging
     /// - SeeAlso: https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/logging/
-    public func setLoggingLevel(_ level: LogLevel) async throws {
-        try validateServerCapability(\.logging, "Logging")
-        let request = SetLoggingLevel.request(.init(level: level))
-        _ = try await sendAndAwait(request)
+    /// The minimum log level this client wants, applied to every subsequent request.
+    ///
+    /// `logging/setLevel` is gone: the level now travels per-request in
+    /// `_meta["io.modelcontextprotocol/logLevel"]`, and its **absence means the server
+    /// MUST NOT send log notifications at all**. So this is a local preference, not a
+    /// request — nothing goes over the wire until the next call does.
+    public func setLoggingLevel(_ level: LogLevel?) {
+        self.requestedLogLevel = level
     }
 
     // MARK: - Completions

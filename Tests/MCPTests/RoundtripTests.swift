@@ -103,11 +103,14 @@ struct RoundtripTests {
         let initTask = Task {
             let result = try await client.connect(transport: clientTransport)
 
-            #expect(result.serverInfo.name == "TestServer")
-            #expect(result.serverInfo.version == "1.0.0")
+            // `connect` now returns the DISCOVERY result, not an initialize result:
+            // serverInfo moved into `_meta`, and a single-revision server reports what
+            // it speaks as a list rather than a negotiated scalar.
+            #expect(result.serverInfo?.name == "TestServer")
+            #expect(result.serverInfo?.version == "1.0.0")
             #expect(result.capabilities.prompts != nil)
             #expect(result.capabilities.tools != nil)
-            #expect(result.protocolVersion == Version.latest)
+            #expect(result.supportedVersions == [Version.current])
         }
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
@@ -122,21 +125,24 @@ struct RoundtripTests {
             group.cancelAll()
         }
 
-        // Test ping
-        let pingTask = Task {
-            try await client.ping()
-            // Ping doesn't return anything, so just getting here without throwing is success
-            #expect(Bool(true))
+        // `ping` was removed in this revision. `server/discover` is the protocol-level
+        // round trip that replaces it — and unlike ping it returns something worth
+        // asserting, so the check is that the answer is well-formed rather than merely
+        // that nothing threw.
+        let discoverTask = Task {
+            let result = try await client.discover()
+            #expect(result.supportedVersions == [Version.current])
+            #expect(result.resultType == .complete)
         }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 try await Task.sleep(for: .seconds(1))
-                pingTask.cancel()
+                discoverTask.cancel()
                 throw CancellationError()
             }
             group.addTask {
-                try await pingTask.value
+                try await discoverTask.value
             }
             try await group.next()
             group.cancelAll()

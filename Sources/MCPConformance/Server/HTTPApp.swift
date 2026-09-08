@@ -21,44 +21,32 @@ actor HTTPApp {
         /// The MCP endpoint path.
         var endpoint: String
 
-        /// Session timeout in seconds.
-        var sessionTimeout: TimeInterval
-
-        /// SSE retry interval in milliseconds for priming events.
-        var retryInterval: Int?
-
         init(
             host: String = "127.0.0.1",
             port: Int = 3000,
-            endpoint: String = "/mcp",
-            sessionTimeout: TimeInterval = 3600,
-            retryInterval: Int? = nil
+            endpoint: String = "/mcp"
         ) {
             self.host = host
             self.port = port
             self.endpoint = endpoint
-            self.sessionTimeout = sessionTimeout
-            self.retryInterval = retryInterval
         }
     }
 
-    /// Factory function to create MCP Server instances for each session.
-    typealias ServerFactory = @Sendable (String, StatefulHTTPServerTransport) async throws -> Server
+    /// Factory function to build the single MCP `Server` this app serves.
+    ///
+    /// One server, one transport, for the life of the process. MCP 2026-07-28 has no
+    /// sessions, so there is nothing to key a per-connection server on — and building
+    /// one anyway would recreate the session plane the revision removed.
+    typealias ServerFactory = @Sendable (StatelessHTTPServerTransport) async throws -> Server
 
     private let configuration: Configuration
     private let serverFactory: ServerFactory
     private let validationPipeline: (any HTTPRequestValidationPipeline)?
     private var channel: Channel?
-    private var sessions: [String: SessionContext] = [:]
+    private var server: Server?
+    private var transport: StatelessHTTPServerTransport?
 
     nonisolated let logger: Logger
-
-    struct SessionContext {
-        let server: Server
-        let transport: StatefulHTTPServerTransport
-        let createdAt: Date
-        var lastAccessedAt: Date
-    }
 
     // MARK: - Init
 
@@ -66,9 +54,9 @@ actor HTTPApp {
     ///
     /// - Parameters:
     ///   - configuration: Application configuration.
-    ///   - validationPipeline: Custom validation pipeline passed to each transport.
-    ///     If `nil`, transports use their sensible defaults.
-    ///   - serverFactory: Factory function to create Server instances for each session.
+    ///   - validationPipeline: Custom validation pipeline passed to the transport.
+    ///     If `nil`, the transport uses the set this revision requires.
+    ///   - serverFactory: Builds the single MCP `Server` this app serves.
     ///   - logger: Optional logger instance.
     init(
         configuration: Configuration = Configuration(),
@@ -129,17 +117,28 @@ actor HTTPApp {
             ]
         )
 
+        // Build the server and bring the transport up BEFORE binding, so the first
+        // request cannot arrive at a transport that has not connected yet.
+        let transport = StatelessHTTPServerTransport(
+            validationPipeline: validationPipeline,
+            logger: logger
+        )
+        let server = try await serverFactory(transport)
+        try await server.start(transport: transport)
+        self.transport = transport
+        self.server = server
+
         let channel = try await bootstrap.bind(host: configuration.host, port: configuration.port).get()
         self.channel = channel
-
-        Task { await sessionCleanupLoop() }
 
         try await channel.closeFuture.get()
     }
 
-    /// Stops the HTTP application gracefully, closing all sessions.
+    /// Stops the HTTP application gracefully.
     func stop() async {
-        await closeAllSessions()
+        await transport?.disconnect()
+        transport = nil
+        server = nil
         try? await channel?.close()
         channel = nil
         logger.info("MCP HTTP application stopped")
@@ -149,120 +148,31 @@ actor HTTPApp {
 
     var endpoint: String { configuration.endpoint }
 
-    /// Routes an incoming HTTP request to the appropriate session transport.
+    /// Hands the request to the one transport.
     ///
-    /// - Requests with a valid `Mcp-Session-Id` are forwarded to the matching transport.
-    /// - POST requests with an `initialize` body create a new session.
-    /// - All other requests without a session return an error.
+    /// There is no routing left to do: no session header to look up, no `initialize`
+    /// body to special-case, no DELETE to tear anything down. The transport itself
+    /// answers non-POST with 405.
     func handleHTTPRequest(_ request: HTTPRequest) async -> HTTPResponse {
-        let sessionID = request.header(HTTPHeaderName.sessionID)
-
-        // Route to existing session
-        if let sessionID, var session = sessions[sessionID] {
-            session.lastAccessedAt = Date()
-            sessions[sessionID] = session
-
-            let response = await session.transport.handleRequest(request)
-
-            // Clean up on successful DELETE
-            if request.method.uppercased() == "DELETE" && response.statusCode == 200 {
-                sessions.removeValue(forKey: sessionID)
-            }
-
-            return response
-        }
-
-        // No session — check for initialize request
-        if request.method.uppercased() == "POST",
-            let body = request.body,
-            let kind = JSONRPCMessageKind(data: body),
-            kind.isInitializeRequest
-        {
-            return await createSessionAndHandle(request)
-        }
-
-        // No session and not initialize
-        if sessionID != nil {
-            return .error(statusCode: 404, .invalidRequest("Not Found: Session not found or expired"))
-        }
-        return .error(
-            statusCode: 400,
-            .invalidRequest("Bad Request: Missing \(HTTPHeaderName.sessionID) header")
-        )
-    }
-
-    // MARK: - Session Management
-
-    private struct FixedSessionIDGenerator: SessionIDGenerator {
-        let sessionID: String
-        func generateSessionID() -> String { sessionID }
-    }
-
-    private func createSessionAndHandle(_ request: HTTPRequest) async -> HTTPResponse {
-        let sessionID = UUID().uuidString
-
-        let transport = StatefulHTTPServerTransport(
-            sessionIDGenerator: FixedSessionIDGenerator(sessionID: sessionID),
-            validationPipeline: validationPipeline,
-            retryInterval: configuration.retryInterval,
-            logger: logger
-        )
-
-        do {
-            let server = try await serverFactory(sessionID, transport)
-            try await server.start(transport: transport)
-
-            sessions[sessionID] = SessionContext(
-                server: server,
-                transport: transport,
-                createdAt: Date(),
-                lastAccessedAt: Date()
-            )
-
-            let response = await transport.handleRequest(request)
-
-            // If transport returned an error, clean up
-            if case .error = response {
-                sessions.removeValue(forKey: sessionID)
-                await transport.disconnect()
-            }
-
-            return response
-        } catch {
-            await transport.disconnect()
+        guard let transport else {
             return .error(
-                statusCode: 500,
-                .internalError("Failed to create session: \(error.localizedDescription)")
+                statusCode: 503,
+                .internalError("Service Unavailable: transport not started")
             )
         }
+        return await transport.handleRequest(request)
     }
 
-    private func closeSession(_ sessionID: String) async {
-        guard let session = sessions.removeValue(forKey: sessionID) else { return }
-        await session.transport.disconnect()
-        logger.info("Closed session", metadata: ["sessionID": "\(sessionID)"])
-    }
-
-    private func closeAllSessions() async {
-        for sessionID in sessions.keys {
-            await closeSession(sessionID)
-        }
-    }
-
-    private func sessionCleanupLoop() async {
-        while true {
-            try? await Task.sleep(for: .seconds(60))
-
-            let now = Date()
-            let expired = sessions.filter { _, context in
-                now.timeIntervalSince(context.lastAccessedAt) > configuration.sessionTimeout
-            }
-
-            for (sessionID, _) in expired {
-                logger.info("Session expired", metadata: ["sessionID": "\(sessionID)"])
-                await closeSession(sessionID)
-            }
-        }
+    /// Tell the transport a client went away, so the request it was serving is
+    /// cancelled rather than left running against a socket nobody is reading.
+    ///
+    /// This is a MUST in this revision — "the server MUST treat a client disconnect as
+    /// cancellation of that request" — and it cannot be inferred from a failed write,
+    /// because a long-running handler may not write anything for a while.
+    func clientDisconnected(requestID: String?) async {
+        guard let transport, let requestID else { return }
+        await transport.cancelInFlight(requestID: requestID)
+        await transport.closeListenStream(requestID: requestID)
     }
 }
 
