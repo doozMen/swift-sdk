@@ -914,9 +914,14 @@ public actor Server {
         // Store the handler task for potential cancellation
         pendingRequestTasks[request.id] = handlerTask
 
-        // Ensure cleanup happens regardless of success or failure
+        // Ensure cleanup happens regardless of success or failure — but only of THIS
+        // request's entry. Sending the response frees the id in the transport, and a
+        // newer request reusing it can register its own task here before this runs;
+        // removing that entry would make the newer request uncancellable.
         defer {
-            pendingRequestTasks.removeValue(forKey: request.id)
+            if pendingRequestTasks[request.id] == handlerTask {
+                pendingRequestTasks.removeValue(forKey: request.id)
+            }
         }
 
         do {
@@ -925,7 +930,11 @@ public actor Server {
                 response, method: request.method, cacheHint: handlerContext.cache.hint)
             return try await respond(stamped, send: sendResponse)
         } catch is CancellationError {
-            // Request was cancelled, don't send a response per MCP spec
+            // Request was cancelled, don't send a response per MCP spec. A transport that
+            // parked an exchange for this id must still end it, or the exchange hangs and
+            // the id stays taken for every caller. The handler has finished by now, so
+            // nothing can answer late into a newer request that reuses the id.
+            await (connection as? any InFlightRequestAbandoning)?.abandon(request.id)
             return nil
         } catch let ask as InputRequiredSignal {
             // Not a failure: the handler is asking the client for something. In this

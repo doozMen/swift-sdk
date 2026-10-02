@@ -30,6 +30,12 @@ private func body(
     if let capabilities {
         meta["io.modelcontextprotocol/clientCapabilities"] = capabilities
     }
+    // MERGE a caller's `_meta` rather than overwrite it. Claude sends `progressToken` in
+    // the same envelope as the protocol version, and a helper that dropped it could
+    // never exercise the progress path the way a real client does.
+    if let callerMeta = extra["_meta"] as? [String: Any] {
+        meta.merge(callerMeta) { _, caller in caller }
+    }
     var params: [String: Any] = extra
     params["_meta"] = meta
     var json: [String: Any] = ["jsonrpc": "2.0", "method": method, "params": params]
@@ -392,6 +398,442 @@ struct HTTPTransportCollisionTests {
         #expect(first.statusCode == 200)
         let second = await transport.handleRequest(post(body(id: 1)))
         #expect(second.statusCode == 200)
+
+        await server.stop()
+    }
+}
+
+// MARK: - Every exit frees the id
+
+/// Resumes a continuation exactly once, whichever racer gets there first.
+private final class ResumeOnce<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+
+    init(_ continuation: CheckedContinuation<T, Never>) { self.continuation = continuation }
+
+    func resume(_ value: T) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
+    }
+}
+
+/// `body()`'s result within `limit`, or `nil` if it was still running.
+///
+/// Not a task group: a group waits for every child, and the thing under test here is
+/// precisely an exchange parked on a continuation that ignores cancellation. Racing
+/// two unstructured tasks lets the test go red in seconds instead of hanging the run;
+/// the orphan is released when the test stops its server.
+private func within<T: Sendable>(
+    _ limit: Duration, _ body: @escaping @Sendable () async -> T
+) async -> T? {
+    await withCheckedContinuation { continuation in
+        let gate = ResumeOnce<T?>(continuation)
+        Task { gate.resume(await body()) }
+        Task {
+            try? await Task.sleep(for: limit)
+            gate.resume(nil)
+        }
+    }
+}
+
+/// The JSON-RPC messages an SSE response carried, or `nil` if the transport never
+/// finished the stream within `limit`.
+private func drain(_ response: HTTPResponse, within limit: Duration = .seconds(5)) async
+    -> [[String: Any]]?
+{
+    guard case .stream(let stream, _) = response else { return [] }
+    let frames: [Data]? = await within(limit) {
+        var collected: [Data] = []
+        do {
+            for try await frame in stream { collected.append(frame) }
+        } catch {}
+        return collected
+    }
+    return frames?.compactMap { frame in
+        guard let text = String(data: frame, encoding: .utf8),
+            let line = text.split(separator: "\n").first(where: { $0.hasPrefix("data: ") }),
+            let json = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8))
+        else { return nil }
+        return json as? [String: Any]
+    }
+}
+
+/// A `tools/call` request the way Claude Code sends one: `progressToken` in `_meta`.
+private func call(
+    _ tool: String, id: Any, progressToken: Any? = nil,
+    extra: [String: String] = [:]
+) -> HTTPRequest {
+    var params: [String: Any] = ["name": tool, "arguments": [:] as [String: Any]]
+    if let progressToken { params["_meta"] = ["progressToken": progressToken] }
+    return post(
+        body(id: id, method: "tools/call", params: params),
+        method: "tools/call", name: tool, extra: extra)
+}
+
+private func cancel(_ requestID: Any) -> HTTPRequest {
+    post(
+        body(
+            id: nil, method: "notifications/cancelled",
+            params: ["requestId": requestID, "reason": "user pressed Esc"]),
+        method: "notifications/cancelled")
+}
+
+private func listen(id: Any) -> HTTPRequest {
+    post(
+        body(
+            id: id, method: "subscriptions/listen",
+            params: ["notifications": ["toolsListChanged": true]]),
+        method: "subscriptions/listen")
+}
+
+/// A live server with the three tool shapes the id-lifecycle tests need.
+///
+/// - `quick` answers at once, emitting one progress notification when asked to.
+/// - `slow` emits progress, then waits `gate` before emitting a second one and
+///   answering — long enough to hold its id while a second request arrives.
+/// - `hang` sleeps for a minute and HONOURS cancellation, which is how a real handler
+///   behaves when the client presses Esc.
+/// - `self-cancel` throws `CancellationError` on its own, the other cancellation trigger.
+///
+/// Every progress notification names the request it came from in its `message`, so a
+/// test can tell whose progress reached which stream.
+private func lifecycleTransport(gate: Duration = .milliseconds(300)) async throws
+    -> (StatelessHTTPServerTransport, Server)
+{
+    let transport = StatelessHTTPServerTransport()
+    let server = Server(
+        name: "T", version: "1.0", capabilities: .init(tools: .init(listChanged: true)))
+    try await server.start(transport: transport)
+    await server.withMethodHandler(ListTools.self) { _ in .init(tools: []) }
+    await server.withMethodHandler(CallTool.self) { [server] params in
+        let token = params._meta?.progressToken
+        let from = Server.currentHandlerContext.map { "\($0.id)" } ?? "?"
+        func progress(_ value: Double) async throws {
+            guard let token else { return }
+            try await server.notify(
+                ProgressNotification.message(
+                    .init(progressToken: token, progress: value, total: 2, message: from)))
+        }
+        switch params.name {
+        case "slow":
+            try await progress(1)
+            try await Task.sleep(for: gate)
+            try await progress(2)
+        case "hang":
+            try await Task.sleep(for: .seconds(60))
+        case "self-cancel":
+            throw CancellationError()
+        default:
+            try await progress(1)
+        }
+        return .init(content: [.text(text: params.name, annotations: nil, _meta: nil)], isError: false)
+    }
+    return (transport, server)
+}
+
+private func isProgress(_ message: [String: Any]) -> Bool {
+    message["method"] as? String == ProgressNotification.name
+}
+
+/// Which request a progress frame came from (the `message` the test tools stamp on it).
+private func progressSource(_ message: [String: Any]) -> String? {
+    (message["params"] as? [String: Any])?["message"] as? String
+}
+
+/// A well-formed request body with its id (and optional extras) spelled exactly as
+/// given, for the tests where the spelling IS the subject.
+private func rawBody(
+    id: String, method: String = "tools/list", params: String = "", meta: String = ""
+) -> Data {
+    let envelope =
+        #""io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}"#
+    let metaMembers = meta.isEmpty ? envelope : envelope + "," + meta
+    let paramMembers = params.isEmpty ? "" : params + ","
+    return Data(
+        #"{"jsonrpc":"2.0","id":\#(id),"method":"\#(method)","params":{\#(paramMembers)"_meta":{\#(metaMembers)}}}"#
+            .utf8)
+}
+
+/// The JSON-RPC error a cancelled request is answered with: always the same, never
+/// exception text (signed ruling C1).
+private func expectCancelledAnswer(_ response: HTTPResponse?, id: Int, _ note: String = "") {
+    #expect(response?.statusCode == 200, "a cancelled call answers 200 \(note)")
+    let error = response.flatMap(errorObject)
+    #expect(error?["code"] as? Int == -32800, "the fixed cancellation code \(note)")
+    #expect(error?["message"] as? String == "Request cancelled", "the fixed message \(note)")
+    #expect(response.flatMap(responseID) as? Int == id, "correlatable \(note)")
+}
+
+/// A request id is free again the moment its exchange ends — however it ends.
+///
+/// Every test here reuses an id SEQUENTIALLY, which is ordinary client behaviour: each
+/// Claude Code session counts from 0, and every Claude Code `tools/call` carries
+/// `progressToken = id`. Fork `.1` leaked the id on every exit except a plain JSON
+/// response, so the second session's calls were refused with 409 until restart.
+@Suite("MCP 2026-07-28 HTTP transport: every exit frees the id")
+struct HTTPTransportIDLifecycleTests {
+    @Test("A progress-token request frees its id once its stream completes", .timeLimit(.minutes(1)))
+    func testProgressIDReusableAfterCompletion() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        for round in 1...2 {
+            let response = await transport.handleRequest(call("quick", id: 7, progressToken: 7))
+            #expect(response.statusCode == 200, "round \(round)")
+            let messages = await drain(response)
+            #expect(messages?.contains(where: isProgress) == true, "round \(round)")
+            #expect(messages?.last?["id"] as? Int == 7, "round \(round)")
+        }
+        // The plain JSON path shares the same id space.
+        let plain = await transport.handleRequest(post(body(id: 7)))
+        #expect(plain.statusCode == 200)
+
+        await server.stop()
+    }
+
+    /// No `Server` here: the test plays the server side by hand, so it asserts what the
+    /// transport does when a listen ends and nothing about WHEN the Server's listen
+    /// handler answers. (Today it answers right after the ack, which ends every listen
+    /// stream at once — a separate defect this test must not lock in.)
+    @Test("A listen releases its id and its caller's request once its stream ends", .timeLimit(.minutes(1)))
+    func testListenIDReleasedWhenStreamEnds() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
+
+        // Graceful teardown: the server answers the listen request.
+        let tornDown = await transport.handleRequest(
+            post(body(id: 5, method: "subscriptions/listen", params: ["notifications": [:] as [String: Any]]),
+                 method: "subscriptions/listen", extra: [HTTPHeaderName.authorization: "Bearer alice-token"]))
+        #expect(tornDown.statusCode == 200)
+        try await transport.send(
+            Data(#"{"jsonrpc":"2.0","id":5,"result":{"resultType":"complete","_meta":{}}}"#.utf8))
+        #expect(await drain(tornDown) != nil)
+        #expect(
+            await transport.httpRequestContext(for: .number(5)) == nil,
+            "a finished listen must not keep its caller's request (and Authorization header)")
+
+        // Close: the client went away.
+        let closed = await transport.handleRequest(listen(id: 5))
+        #expect(closed.statusCode == 200)
+        await transport.closeListenStream(requestID: "5")
+        #expect(await drain(closed) != nil)
+        #expect(await transport.httpRequestContext(for: .number(5)) == nil)
+
+        await transport.disconnect()
+    }
+
+    /// One `isInFlight` for all three entry points. Fork `.1` let a listen through on an
+    /// id a parked JSON request still held, overwriting that request's HTTP context —
+    /// the credential-crossing class (#267) the guard exists to stop.
+    @Test("An id held by any in-flight exchange is refused by every entry point", .timeLimit(.minutes(1)))
+    func testHeldIDRefusedEverywhere() async throws {
+        let (transport, server) = try await lifecycleTransport(gate: .seconds(2))
+
+        // A parked JSON request holds id 3.
+        let parked = Task {
+            await transport.handleRequest(
+                call("slow", id: 3, extra: [HTTPHeaderName.authorization: "Bearer alice-token"]))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let listenOnJSON = await transport.handleRequest(listen(id: 3))
+        #expect(listenOnJSON.statusCode == 409)
+        let progressOnJSON = await transport.handleRequest(call("quick", id: 3, progressToken: "p3"))
+        #expect(progressOnJSON.statusCode == 409)
+        let context = await transport.httpRequestContext(for: .number(3))
+        #expect(context?.header(HTTPHeaderName.authorization) == "Bearer alice-token")
+        #expect(await parked.value.statusCode == 200)
+
+        // An open progress stream holds id 4.
+        let stream = await transport.handleRequest(call("slow", id: 4, progressToken: 4))
+        #expect(stream.statusCode == 200)
+        #expect(await transport.handleRequest(post(body(id: 4))).statusCode == 409)
+        #expect(await transport.handleRequest(listen(id: 4)).statusCode == 409)
+        #expect(await transport.handleRequest(call("quick", id: 4, progressToken: "p4")).statusCode == 409)
+        _ = await drain(stream)
+
+        await server.stop()
+    }
+
+    /// The token twin of the id guard. Keyed on the client's token alone, a second
+    /// caller's route displaced the first, and one caller's progress reached the
+    /// other's stream. Signed ruling C2: a token two requests share is unrouted for
+    /// BOTH until both have finished — no new error status, and no progress crosses
+    /// in either direction. Note "7" and 7 share a route key, as they share an id key.
+    @Test("Two requests sharing a progress token both succeed, and neither receives the other's progress", .timeLimit(.minutes(1)))
+    func testSharedProgressTokenUnrouted() async throws {
+        let (transport, server) = try await lifecycleTransport(gate: .milliseconds(500))
+
+        let first = await transport.handleRequest(call("slow", id: 1, progressToken: "T"))
+        #expect(first.statusCode == 200)
+        try await Task.sleep(for: .milliseconds(100))
+
+        let second = await transport.handleRequest(call("slow", id: 2, progressToken: "T"))
+        #expect(second.statusCode == 200, "a shared token is no reason to refuse a request")
+
+        async let firstMessages = drain(first)
+        async let secondMessages = drain(second)
+        let (a, b) = await (firstMessages, secondMessages)
+
+        #expect(a?.last?["id"] as? Int == 1, "the first request still gets its own answer")
+        #expect(b?.last?["id"] as? Int == 2, "the second request still gets its own answer")
+        #expect(
+            a?.filter(isProgress).allSatisfy { progressSource($0) == "1" } == true,
+            "the first stream never carries the second request's progress")
+        #expect(
+            b?.filter(isProgress).allSatisfy { progressSource($0) == "2" } == true,
+            "the second stream never carries the first request's progress")
+
+        // Once both have finished, the token routes again.
+        let again = await transport.handleRequest(call("quick", id: 3, progressToken: "T"))
+        #expect(await drain(again)?.contains(where: isProgress) == true)
+
+        await server.stop()
+    }
+
+    @Test("A progress token that is not a string or an integer is refused", .timeLimit(.minutes(1)))
+    func testNonPlainProgressTokenRefused() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        // `1.0`, `1e2` and `-0` are numbers but not integer literals: a reader that
+        // turns them into 1, 100 and 0 keys them as another caller's real token.
+        for token in ["true", "false", "0.5", "null", #"{"x":1}"#, "1.0", "1e2", "-0"] {
+            let request = post(
+                rawBody(
+                    id: "1", method: "tools/call", params: #""name":"quick","arguments":{}"#,
+                    meta: #""progressToken":\#(token)"#),
+                method: "tools/call", name: "quick")
+            let response = await within(.seconds(5)) { await transport.handleRequest(request) }
+            #expect(response?.statusCode == 400, "progressToken \(token) must be refused")
+        }
+        // `true` must not have taken token (or id) 1 from anyone.
+        let plain = await transport.handleRequest(call("quick", id: 1, progressToken: 1))
+        #expect(plain.statusCode == 200)
+        #expect(await drain(plain)?.contains(where: isProgress) == true)
+
+        await server.stop()
+    }
+
+    /// Signed ruling C1: a cancelled JSON call ends with one fixed answer, HTTP 200 and
+    /// a JSON-RPC error, never exception text. Claude Code's Esc does not abort the
+    /// POST, so this is what it actually receives.
+    @Test("A cancelled JSON call answers 200 with the fixed cancellation error", .timeLimit(.minutes(1)))
+    func testCancelledJSONAnswer() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        let original = Task { await transport.handleRequest(call("hang", id: 9)) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await transport.handleRequest(cancel(9)).statusCode == 202)
+        expectCancelledAnswer(await within(.seconds(5)) { await original.value }, id: 9)
+
+        await server.stop()
+    }
+
+    /// The other cancellation trigger: a handler that throws `CancellationError` on its
+    /// own, with no client cancel at all. On `.1` it hung exactly like a client cancel.
+    @Test("A handler that cancels itself ends its exchange and frees its id", .timeLimit(.minutes(1)))
+    func testSelfCancelFreesID() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        let json = await within(.seconds(5)) { await transport.handleRequest(call("self-cancel", id: 13)) }
+        expectCancelledAnswer(json, id: 13, "(JSON)")
+        #expect(await transport.handleRequest(call("quick", id: 13)).statusCode == 200)
+
+        let stream = await transport.handleRequest(call("self-cancel", id: 14, progressToken: 14))
+        #expect(stream.statusCode == 200)
+        #expect(await drain(stream) != nil, "the self-cancelled stream must end")
+        let reuse = await transport.handleRequest(call("quick", id: 14, progressToken: 14))
+        #expect(reuse.statusCode == 200)
+        _ = await drain(reuse)
+
+        await server.stop()
+    }
+
+    @Test("A cancelled JSON request returns instead of hanging, and frees its id", .timeLimit(.minutes(1)))
+    func testCancelledJSONRequestFreesID() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        let original = Task { await transport.handleRequest(call("hang", id: 9)) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await transport.handleRequest(cancel(9)).statusCode == 202)
+
+        let ended = await within(.seconds(5)) { await original.value }
+        #expect(ended != nil, "the cancelled exchange must return, not park forever")
+
+        let reuse = await transport.handleRequest(call("quick", id: 9))
+        #expect(reuse.statusCode == 200)
+
+        await server.stop()
+    }
+
+    @Test("A cancelled progress request ends its stream, and frees its id", .timeLimit(.minutes(1)))
+    func testCancelledProgressRequestFreesID() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        let stream = await transport.handleRequest(call("hang", id: 11, progressToken: 11))
+        #expect(stream.statusCode == 200)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await transport.handleRequest(cancel(11)).statusCode == 202)
+        #expect(await drain(stream) != nil, "the cancelled stream must end")
+
+        let reuse = await transport.handleRequest(call("quick", id: 11, progressToken: 11))
+        #expect(reuse.statusCode == 200)
+        _ = await drain(reuse)
+
+        await server.stop()
+    }
+
+    /// Freeing ids makes a stale subscription id reachable from a progress stream. The
+    /// Server never forgets a listen id, so a notification tagged with subscription 7
+    /// must never reach a progress stream that happens to reuse id 7.
+    @Test("A subscription-tagged notification never reaches a progress stream", .timeLimit(.minutes(1)))
+    func testSubscriptionNotificationNeverOnProgressStream() async throws {
+        let (transport, server) = try await lifecycleTransport(gate: .milliseconds(500))
+
+        // Let the Server finish acknowledging listen 7 (it remembers the id from then
+        // on), then end the stream explicitly — whether or not it already ended itself.
+        let subscription = await transport.handleRequest(listen(id: 7))
+        _ = await drain(subscription, within: .seconds(1))
+        await transport.closeListenStream(requestID: "7")
+
+        let progress = await transport.handleRequest(call("slow", id: 7, progressToken: "p7"))
+        #expect(progress.statusCode == 200)
+        try await Task.sleep(for: .milliseconds(100))
+        try await transport.send(
+            Data(
+                #"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":7}}}"#
+                    .utf8))
+
+        let messages = await drain(progress)
+        #expect(messages != nil)
+        #expect(
+            messages?.contains(where: { $0["method"] as? String == ToolListChangedNotification.name })
+                == false)
+
+        await server.stop()
+    }
+
+    /// The transport keys an id by reading it one way and the Server decodes it
+    /// another. Fork `.1` read `true` as 1, while the Server refused it and never
+    /// answered: the exchange parked forever and id 1 was refused for every caller until
+    /// restart. Signed ruling 0: every id that is not a string or an integer answers 400.
+    @Test("A request id that is not a string or an integer is refused, and poisons nothing", .timeLimit(.minutes(1)))
+    func testNonPlainIDsRefused() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        // `7.0`, `1e2`, `1E0` and `-0` read as integers through `as? Int`, but they are
+        // not integer literals: "any non-string non-integer id answers 400" (record owner).
+        for odd in ["true", "false", "null", "7.5", #"{"nested":1}"#, "7.0", "1e2", "1E0", "-0"] {
+            let request = post(rawBody(id: odd))
+            let response = await within(.seconds(5)) { await transport.handleRequest(request) }
+            #expect(response?.statusCode == 400, "id \(odd) must be refused, not parked")
+        }
+        for plain in ["0", "1", "7", "-3", "\(Int.max)", #""abc""#, #""7.0""#] {
+            let response = await transport.handleRequest(post(rawBody(id: plain)))
+            #expect(response.statusCode == 200, "id \(plain)")
+        }
 
         await server.stop()
     }
