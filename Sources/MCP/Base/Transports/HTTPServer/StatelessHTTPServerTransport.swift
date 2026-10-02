@@ -40,12 +40,39 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
     private let incomingStream: AsyncThrowingStream<Data, Swift.Error>
     private let incomingContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation
 
-    // MARK: - Per-request state, keyed by client-chosen JSON-RPC id
+    // MARK: - Per-exchange state, keyed by the id this transport minted
 
-    /// Request id → the continuation the HTTP handler is parked on.
+    /// What one client sent: the values the transport replaced on the way in and must
+    /// put back on every message that leaves for that client.
+    ///
+    /// JSON-RPC ids are chosen by the client, and this transport serves many clients at
+    /// once with no session left to scope them: every Claude Code session counts from 0
+    /// and sends `progressToken = id`, so two sessions in flight at once carry the same
+    /// ids. Keying any state on a client's id therefore had to refuse the second caller
+    /// (409) or let it displace the first — a hung exchange, or one handler reading
+    /// another caller's `Authorization` header (upstream #254, #267).
+    ///
+    /// So a client's id never reaches the Server. The transport mints its own, unique for
+    /// the life of the process and never reused, splices it over the client's id and
+    /// progress token (``JSONRPCSpans``), and restores the client's values on the way out.
+    private struct Exchange {
+        let clientID: ID
+        let clientToken: ID?
+    }
+
+    /// Minted id → what the client sent.
+    private var exchanges: [String: Exchange] = [:]
+
+    /// Random per transport, so a minted id is not something a client can predict. It
+    /// would not help to: only the Server ever sees minted ids, and a client's id is
+    /// never looked up as one.
+    private let mintPrefix = "exchange-\(UUID().uuidString.lowercased())-"
+    private var mintCount = 0
+
+    /// Minted id → the continuation the HTTP handler is parked on.
     private var responseWaiters: [String: CheckedContinuation<Data, any Error>] = [:]
 
-    /// Request id → the originating HTTP request, surfaced to handlers via
+    /// Minted id → the originating HTTP request, surfaced to handlers via
     /// ``Server/currentHandlerContext``.
     private var httpRequestContexts: [String: HTTPRequest] = [:]
 
@@ -53,43 +80,19 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
     ///
     /// Two kinds of request get one: a `subscriptions/listen` (which never ends until
     /// the server tears it down) and any request that asked for progress (which ends
-    /// with its own final response). Both are keyed the same way because both deliver
-    /// their response — if they have one — on the stream rather than as a JSON body.
+    /// with its own final response). Both deliver their response — if they have one —
+    /// on the stream rather than as a JSON body.
     ///
-    /// The kind is what keeps them apart once ids are reused. `Server` remembers every
-    /// listen id it has acknowledged, so a notification tagged with subscription 7 can
-    /// arrive long after that stream closed — and by then id 7 may belong to another
-    /// caller's progress stream.
+    /// The kind decides what may be delivered on it: a subscription-tagged notification
+    /// only on a listen stream, a progress notification only on a progress stream.
     private struct OpenStream {
         enum Kind { case listen, progress }
         let kind: Kind
         let continuation: AsyncThrowingStream<Data, Swift.Error>.Continuation
     }
 
-    /// Request id → its open SSE response stream.
+    /// Minted id → its open SSE response stream.
     private var openStreams: [String: OpenStream] = [:]
-
-    /// Progress token → the request id whose stream its notifications belong on.
-    ///
-    /// The token is chosen by the client and is opaque; the server just has to send
-    /// notifications carrying it back to the exchange that asked. Without this map a
-    /// progress notification has no addressable destination in a POST-only protocol
-    /// and is silently dropped — which is what made `tools-call-with-progress` fail.
-    ///
-    /// A token is a string key, so `"7"` and `7` share a route exactly as they share an
-    /// id key.
-    ///
-    /// Two requests in flight can carry the same token: every Claude Code session sends
-    /// `progressToken = id` and counts from 0. A token then names no single exchange,
-    /// so it routes nowhere until every request holding it has finished — neither
-    /// caller receives the other's progress, and neither is refused (signed ruling C2).
-    private enum ProgressRoute {
-        case routed(String)
-        case shared(Set<String>)
-    }
-
-    /// Progress token → where its notifications go.
-    private var progressRoutes: [String: ProgressRoute] = [:]
 
     // MARK: - Init
 
@@ -158,11 +161,13 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
         await terminate()
     }
 
-    /// Routes an outgoing server message to whoever is waiting for it.
+    /// Routes an outgoing server message to whoever is waiting for it, with the client's
+    /// own ids put back.
     ///
-    /// - A response goes to the parked HTTP exchange with the matching id.
+    /// - A response goes to the parked HTTP exchange with the matching (minted) id.
     /// - A notification tagged with `_meta["io.modelcontextprotocol/subscriptionId"]`
-    ///   goes to that `subscriptions/listen` stream.
+    ///   goes to that `subscriptions/listen` stream; one carrying a progress token goes
+    ///   to the stream of the request that asked for progress.
     /// - An untagged notification is dropped. There is no untargeted channel in this
     ///   revision, and broadcasting it to every open stream would violate the
     ///   subscription filter each of those streams asked for.
@@ -177,61 +182,41 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
         }
 
         switch kind {
-        case .response(let id):
+        case .response(let minted):
             // The answer ends its exchange, whichever shape the exchange took: the final
             // frame of a progress stream, the graceful teardown of a listen stream, or a
-            // parked JSON body. Then the id is retired HERE, by the code that ends the
-            // exchange — never by the parked handler after its await returns, because by
-            // then a newer request may already be using the same id.
-            if let stream = openStreams[id] {
-                stream.continuation.yield(sseFrame(data))
-            } else if let continuation = responseWaiters.removeValue(forKey: id) {
-                continuation.resume(returning: data)
+            // parked JSON body. The exchange is retired HERE, by the code that ends it —
+            // never by the parked handler after its await returns.
+            let delivered = restoringClientValues(in: data, for: minted)
+            if let stream = openStreams[minted] {
+                stream.continuation.yield(sseFrame(delivered))
+            } else if let continuation = responseWaiters.removeValue(forKey: minted) {
+                continuation.resume(returning: delivered)
             } else {
                 logger.debug(
-                    "No waiter for response, may have timed out",
-                    metadata: ["requestID": "\(id)"]
+                    "No waiter for response: its client went away, or it was cancelled",
+                    metadata: ["requestID": "\(minted)"]
                 )
                 return
             }
-            retire(id)
+            retire(minted)
 
         case .notification(let method):
-            // Two ways a notification is addressed in a POST-only protocol: it names a
-            // subscription stream, or it carries the progress token of a request whose
-            // stream is still open. Anything else has nowhere to go.
-            //
-            // A subscription-tagged notification only ever reaches a LISTEN stream. Ids
-            // are free again once their exchange ends, so the stream now open under a
-            // stale subscription id can be another caller's progress stream.
-            let target: String?
-            let stream: OpenStream?
-            if let subscription = Self.subscriptionID(of: data) {
-                target = subscription
-                stream = openStreams[subscription].flatMap { $0.kind == .listen ? $0 : nil }
-            } else {
-                if case .routed(let id)? = Self.progressToken(of: data).flatMap({ progressRoutes[$0] }) {
-                    target = id
-                } else {
-                    target = nil
-                }
-                stream = target.flatMap { openStreams[$0] }
-            }
-            guard let target else {
+            guard let (minted, kind) = Self.destination(of: data) else {
                 logger.debug(
                     "Untargeted notification dropped: this revision has no standalone stream",
                     metadata: ["method": "\(method)"]
                 )
                 return
             }
-            guard let stream else {
+            guard let stream = openStreams[minted], stream.kind == kind else {
                 logger.debug(
-                    "Notification for a closed subscription dropped",
-                    metadata: ["method": "\(method)", "subscriptionID": "\(target)"]
+                    "Notification for a closed stream dropped",
+                    metadata: ["method": "\(method)", "requestID": "\(minted)"]
                 )
                 return
             }
-            stream.continuation.yield(sseFrame(data))
+            stream.continuation.yield(sseFrame(restoringClientValues(in: data, for: minted)))
 
         case .request(_, let method):
             // Server-initiated requests do not exist in this revision — `ServerRequest`
@@ -301,18 +286,30 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
             return errorResponse
         }
 
+        // Scanned after validation, so every refusal above still echoes the client's id.
+        // Every rewrite below is a splice into these spans, and the duplicate-key check
+        // has to pass before anything trusts a member.
+        let spans: JSONRPCSpans
+        do {
+            spans = try JSONRPCSpans(body)
+        } catch {
+            return .error(statusCode: 400, .invalidRequest("\(error)"), id: envelope.id)
+        }
+
         switch messageKind {
-        case .notification:
-            // The classifier calls a message whose id it cannot read (`7.5`, `null`, an
+        case .notification(let method):
+            // The classifier calls a message with an unreadable id (`7.5`, `null`, an
             // object) a notification. It is a malformed request: answering 202 would
             // leave its sender waiting for a response that never comes.
-            if Self.hasIDMember(body) {
+            if spans.id != nil {
                 return .error(
                     statusCode: 400,
                     .invalidRequest("a request id must be a string or an integer"))
             }
-            // Yield to the server and acknowledge. A notification has no id, so there
-            // is nothing to correlate and nothing to wait for.
+            if method == CancelledNotification.name {
+                forwardClientCancellation(body, spans: spans)
+                return .accepted()
+            }
             incomingContinuation.yield(body)
             return .accepted()
 
@@ -320,102 +317,99 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
             incomingContinuation.yield(body)
             return .accepted()
 
-        case .request(let id, let method):
-            // Park only what the Server will answer, under the key it will answer to.
-            // This classifier reads an id with `as? Int`, which takes `true` as 1; the
-            // Server decodes with `ID`, which refuses it, handles the body as something
-            // other than a request and never answers. The exchange then parks forever
-            // and holds id 1 for every caller until restart. So both sides must agree on
-            // the id, or the request is refused before anything is parked.
-            //
-            // Both decoders also read `7.0`, `1e2` and `-0` as integers, so the decoded id
-            // cannot tell them from `7`, `100` and `0`. The id must be a string or an
-            // integer literal AS WRITTEN (signed ruling 0: "any non-string non-integer id
-            // answers 400").
-            let written = WrittenJSON(body)
-            guard let decoded = try? JSONDecoder().decode(AnyRequest.self, from: body),
-                decoded.id.description == id,
-                written.token(at: ["id"]).map(WrittenJSON.isPlain) == true
-            else {
-                return .error(
-                    statusCode: 400,
-                    .invalidRequest("a request id must be a string or an integer"))
-            }
-            // The same rule for a progress token, for the same reason: progress routes are
-            // keyed on it, and `true` would key as "1" — another caller's real token.
-            if Self.hasNonPlainProgressToken(decoded.params)
-                || !written.tokensArePlain(at: [["params", "progressToken"], ["params", "_meta", "progressToken"]])
-            {
-                return .error(
-                    statusCode: 400,
-                    .invalidRequest("a progress token must be a string or an integer"),
-                    id: decoded.id)
-            }
-            if method == SubscriptionsListen.name {
-                return await openListenStream(body, requestID: id, request: request)
-            }
-            // A request that asked for progress gets an SSE response: the
-            // notifications have to reach the caller BEFORE the final response, and a
-            // single JSON body cannot carry anything that arrives first.
-            if let token = envelope.progressToken {
-                return await openProgressStream(
-                    body, requestID: id, token: token, typedID: envelope.id, request: request)
-            }
-            return await handleJSONRPCRequest(
-                body, requestID: id, typedID: envelope.id, request: request)
+        case .request(_, let method):
+            return await admit(body, spans: spans, method: method, request: request)
         }
+    }
+
+    /// Mints an id for one request, splices it over the client's id and progress token,
+    /// and opens the exchange the Server's answer will come back to.
+    private func admit(
+        _ body: Data, spans: JSONRPCSpans, method: String, request: HTTPRequest
+    ) async -> HTTPResponse {
+        let idRange: Range<Int>
+        let tokenRange: Range<Int>?
+        let clientID: ID
+        let clientToken: ID?
+        do {
+            guard let range = spans.id else { throw JSONRPCSpans.Malformed("a request needs an id") }
+            idRange = range
+            clientID = try spans.wireID(at: range)
+            tokenRange = try spans.requestProgressToken()
+            clientToken = try tokenRange.map { try spans.wireID(at: $0) }
+        } catch {
+            return .error(statusCode: 400, .invalidRequest("\(error)"))
+        }
+
+        // One minted value serves as both id and token: the token only has to find its
+        // way back to this exchange.
+        let minted = mint()
+        let quoted = Data("\"\(minted)\"".utf8)
+        let rewritten = spans.splicing([(idRange, quoted)] + (tokenRange.map { [($0, quoted)] } ?? []))
+
+        // Park only what the Server will answer, under the id it will answer to. A body
+        // the Server cannot decode as a request is handled as something else and never
+        // answered, so parking it would hang the exchange.
+        guard let decoded = try? JSONDecoder().decode(AnyRequest.self, from: rewritten),
+            decoded.id == .string(minted)
+        else {
+            return .error(statusCode: 400, .invalidRequest(nil), id: clientID)
+        }
+
+        // A minted id is never reused, so this only fires on a minting bug — and then it
+        // must refuse rather than displace: displacing is the bug this design removes.
+        if isInFlight(minted) {
+            logger.error("Minted request id collided", metadata: ["requestID": "\(minted)"])
+            return .error(statusCode: 500, .internalError("Request id collision"), id: clientID)
+        }
+        exchanges[minted] = Exchange(clientID: clientID, clientToken: clientToken)
+
+        if method == SubscriptionsListen.name {
+            return openStream(.listen, rewritten, minted: minted, request: request)
+        }
+        // A request that asked for progress gets an SSE response: the notifications
+        // have to reach the caller BEFORE the final response, and a single JSON body
+        // cannot carry anything that arrives first.
+        if clientToken != nil {
+            return openStream(.progress, rewritten, minted: minted, request: request)
+        }
+        return await handleJSONRPCRequest(rewritten, minted: minted, clientID: clientID, request: request)
     }
 
     private func handleJSONRPCRequest(
         _ body: Data,
-        requestID: String,
-        typedID: ID?,
+        minted: String,
+        clientID: ID,
         request: HTTPRequest
     ) async -> HTTPResponse {
-        // THE GUARD THIS FORK EXISTS FOR.
-        //
-        // JSON-RPC ids are chosen by the client and this transport serves many clients
-        // at once, so two concurrent POSTs carrying id 1 are ordinary. Both of the
-        // dictionaries below are keyed on that id, and letting a second request
-        // overwrite an entry causes two distinct failures:
-        //
-        //   * `responseWaiters` — the first exchange's continuation is displaced and
-        //     never resumed. That HTTP request hangs until the client times out, and
-        //     the continuation leaks. (upstream #254)
-        //   * `httpRequestContexts` — a handler serving one caller then reads ANOTHER
-        //     caller's HTTP request through `Server.currentHandlerContext`, including
-        //     its `Authorization` header. That is a credential disclosure, not just a
-        //     mix-up. (upstream #267)
-        //
-        // Removing the session plane made this MORE load-bearing, not less: ids used to
-        // be scoped per session and now are not scoped at all. So the collision is
-        // refused fail-closed. 409 Conflict matches upstream PR #267 rather than the
-        // 400 this fork used on the retired stateful transport — one hub should not
-        // answer identical client behaviour two different ways.
-        if isInFlight(requestID) {
-            return refuseCollidingID(requestID, typedID: typedID)
-        }
-
-        httpRequestContexts[requestID] = request
+        httpRequestContexts[minted] = request
         incomingContinuation.yield(body)
 
-        // Whoever resumes this continuation has already retired the id (see `retire`),
-        // so nothing is cleaned up after the await: by the time it returns, a newer
-        // request may own the same id, and removing "our" context would remove theirs.
+        // Whoever resumes this continuation has already retired the exchange (see
+        // `retire`), so nothing is cleaned up after the await.
+        //
+        // The cancellation handler is the spec's disconnect rule: "a server MUST treat a
+        // client disconnect as cancellation of that request". An adapter that cancels the
+        // task serving an HTTP exchange when its connection closes gets exactly that,
+        // with no request id to look up — the task IS the exchange.
         let responseData: Data
         do {
-            responseData = try await withCheckedThrowingContinuation { continuation in
-                responseWaiters[requestID] = continuation
+            responseData = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    responseWaiters[minted] = continuation
+                }
+            } onCancel: { [weak self] in
+                Task { await self?.clientWentAway(minted) }
             }
         } catch is CancellationError {
             // The server will never answer: its handler was cancelled, or the client
             // went away. The exchange still has to end with something correlatable.
-            return Self.cancelledResponse(id: typedID)
+            return Self.cancelledResponse(id: clientID)
         } catch {
             return .error(
                 statusCode: 500,
                 .internalError("Error processing request: \(error.localizedDescription)"),
-                id: typedID
+                id: clientID
             )
         }
 
@@ -471,26 +465,26 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
         }
     }
 
-    /// Opens the long-lived SSE response for a `subscriptions/listen` request.
+    /// Opens the SSE response for a `subscriptions/listen` request or for a request
+    /// that asked for progress.
     ///
-    /// The stream is handed back immediately, before the handler has run: the
-    /// acknowledgement the server sends is itself the first frame, and it cannot be
+    /// The stream is handed back immediately, before the handler has run: for a listen,
+    /// the acknowledgement the server sends is itself the first frame, and it cannot be
     /// delivered to a stream that does not exist yet.
-    private func openListenStream(
-        _ body: Data,
-        requestID: String,
-        request: HTTPRequest
-    ) async -> HTTPResponse {
-        // The same guard as every other entry point. Checking only `openStreams` here
-        // let a listen through on an id a parked JSON request still held, overwriting
-        // that request's HTTP context with this caller's.
-        if isInFlight(requestID) {
-            return refuseCollidingID(requestID, typedID: RequestEnvelope(body).id)
-        }
-
+    private func openStream(
+        _ kind: OpenStream.Kind, _ body: Data, minted: String, request: HTTPRequest
+    ) -> HTTPResponse {
         let (stream, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
-        openStreams[requestID] = OpenStream(kind: .listen, continuation: continuation)
-        httpRequestContexts[requestID] = request
+        // A stream its client stops reading — the connection closed and the adapter
+        // cancelled the task iterating it — is the disconnect rule again. `.finished` is
+        // this transport ending the stream itself, which every completed exchange does,
+        // and is not a cancellation.
+        continuation.onTermination = { [weak self] termination in
+            guard case .cancelled = termination else { return }
+            Task { await self?.clientWentAway(minted) }
+        }
+        openStreams[minted] = OpenStream(kind: kind, continuation: continuation)
+        httpRequestContexts[minted] = request
         incomingContinuation.yield(body)
 
         return .stream(
@@ -506,122 +500,166 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
         )
     }
 
-    /// Opens an SSE response for a request that asked for progress notifications.
-    ///
-    /// Same collision guard as the JSON path: the stream is keyed on the client-chosen
-    /// id, so a colliding id would displace an open stream and hang its exchange.
-    ///
-    /// A token another request in flight already holds is not refused: it stops
-    /// routing for both (see `progressRoutes`). Overwriting the first route would hand
-    /// the first caller's progress to the second caller's stream.
-    private func openProgressStream(
-        _ body: Data,
-        requestID: String,
-        token: String,
-        typedID: ID?,
-        request: HTTPRequest
-    ) async -> HTTPResponse {
-        if isInFlight(requestID) {
-            return refuseCollidingID(requestID, typedID: typedID)
-        }
-        let (stream, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
-        openStreams[requestID] = OpenStream(kind: .progress, continuation: continuation)
-        switch progressRoutes[token] {
-        case nil:
-            progressRoutes[token] = .routed(requestID)
-        case .routed(let holder)?:
-            logger.debug("A progress token is held by two requests; it routes nowhere until both finish")
-            progressRoutes[token] = .shared([holder, requestID])
-        case .shared(let holders)?:
-            progressRoutes[token] = .shared(holders.union([requestID]))
-        }
-        httpRequestContexts[requestID] = request
-        incomingContinuation.yield(body)
-
-        return .stream(
-            stream,
-            headers: [
-                HTTPHeaderName.contentType: ContentType.sse,
-                HTTPHeaderName.cacheControl: "no-cache",
-                HTTPHeaderName.connection: "keep-alive",
-                HTTPHeaderName.accelBuffering: "no",
-            ]
-        )
-    }
+    // MARK: - Cancellation
 
     /// Close an open subscription stream because its HTTP channel went away.
     ///
-    /// The spec's cancellation rule — a server MUST treat a client disconnect as
-    /// cancellation of that request — is why the framework adapter has to tell the
-    /// transport about the disconnect rather than waiting for a write to fail.
+    /// `requestID` is a minted id, or the client's id when exactly one exchange in
+    /// flight carries it. An adapter that cancels the task serving the exchange needs
+    /// neither: see ``handleRequest(_:)``.
     public func closeListenStream(requestID: String) {
-        retire(requestID)
+        exchange(named: requestID).map(clientWentAway)
     }
 
     /// Abandon an in-flight request because its client disconnected.
     ///
-    /// This frees the id while the server's handler may still be running. A handler
-    /// that then answers late finds no exchange — unless a newer request has reused
-    /// the id in between. Ids minted by the transport (fix B) close that window.
+    /// `requestID` is resolved as in ``closeListenStream(requestID:)``.
     public func cancelInFlight(requestID: String) {
-        retire(requestID)
+        exchange(named: requestID).map(clientWentAway)
     }
 
     /// The server has finished `id` without answering it: its handler threw
-    /// `CancellationError` after the client sent `notifications/cancelled`.
+    /// `CancellationError`.
     ///
-    /// Called only once the handler task has ended, never when the cancellation
-    /// notification arrives. A handler that ignores cancellation and answers late
-    /// would otherwise resume a newer request that reused the id.
+    /// Called only once the handler task has ended, never when a cancellation arrives,
+    /// so the exchange stays open for a handler that ignores cancellation and answers.
     func abandon(_ id: ID) {
         retire(id.description)
     }
 
-    // MARK: - In-flight bookkeeping
-
-    /// Whether any exchange still holds `id`: a parked JSON request, an open stream,
-    /// or an HTTP context a handler can still read. The one test every entry point uses.
-    private func isInFlight(_ id: String) -> Bool {
-        responseWaiters[id] != nil || openStreams[id] != nil || httpRequestContexts[id] != nil
+    /// The client behind `minted` is gone: cancel the Server's handler, end the exchange.
+    ///
+    /// Retired at once, unlike a client's own cancellation: nothing waits for the answer
+    /// any more, and a minted id is never reused, so a handler that answers late finds
+    /// no exchange and its answer is dropped — it cannot reach another request.
+    private func clientWentAway(_ minted: String) {
+        guard exchanges[minted] != nil else { return }
+        forwardCancellation(of: minted, reason: "client disconnected")
+        retire(minted)
     }
 
-    /// Release everything held under `id`, ending its exchange if it is still open.
+    /// A client's `notifications/cancelled` names the client's id, which the Server
+    /// never saw. Forward it under the minted id when it names exactly one exchange.
+    private func forwardClientCancellation(_ body: Data, spans: JSONRPCSpans) {
+        guard let range = try? spans.cancelledRequestID(),
+            let clientID = try? spans.wireID(at: range)
+        else {
+            logger.debug("Cancellation without a usable requestId ignored")
+            return
+        }
+        guard let minted = exchangeToCancel(clientID) else {
+            logger.debug(
+                "Cancellation ignored: it does not name exactly one request in flight",
+                metadata: ["requestID": "\(clientID)"])
+            return
+        }
+        let params = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["params"]
+        let reason = (params as? [String: Any])?["reason"] as? String
+        forwardCancellation(of: minted, reason: reason)
+    }
+
+    /// Which exchange a client's cancellation names, or `nil` to ignore it.
+    ///
+    /// There is no session to say which caller sent it, so a client id may name several
+    /// exchanges at once — two Claude Code sessions both have an id 3 in flight. The
+    /// spec lets a server ignore a cancellation for a request it does not know.
+    private func exchangeToCancel(_ clientID: ID) -> String? {
+        let matches = exchanges.filter { $0.value.clientID == clientID }.map(\.key)
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// The exchange an adapter names: a minted id, or a client's id carried by exactly
+    /// one exchange in flight.
+    private func exchange(named requestID: String) -> String? {
+        if exchanges[requestID] != nil { return requestID }
+        let matches = exchanges.filter { $0.value.clientID.description == requestID }.map(\.key)
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Hands the Server a cancellation for a minted id.
+    private func forwardCancellation(of minted: String, reason: String?) {
+        var params: [String: Any] = ["requestId": minted]
+        if let reason { params["reason"] = reason }
+        let message: [String: Any] = [
+            "jsonrpc": "2.0", "method": CancelledNotification.name, "params": params,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        incomingContinuation.yield(data)
+    }
+
+    // MARK: - In-flight bookkeeping
+
+    private func mint() -> String {
+        mintCount += 1
+        return mintPrefix + String(mintCount)
+    }
+
+    /// Whether any exchange still holds `minted`.
+    private func isInFlight(_ minted: String) -> Bool {
+        exchanges[minted] != nil || responseWaiters[minted] != nil
+            || openStreams[minted] != nil || httpRequestContexts[minted] != nil
+    }
+
+    /// Release everything held under `minted`, ending its exchange if it is still open.
     ///
     /// The ONE exit every path goes through: a delivered response, a handler the
-    /// server cancelled (``abandon(_:)``), a client that went away
-    /// (``cancelInFlight(requestID:)``, ``closeListenStream(requestID:)``). Fork `.1`
-    /// cleaned a different subset on each path and missed `httpRequestContexts` on the
-    /// stream path, so every progress request kept its id — and its caller's
-    /// `Authorization` header — until restart.
-    private func retire(_ id: String) {
-        openStreams.removeValue(forKey: id)?.continuation.finish()
-        responseWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
-        httpRequestContexts.removeValue(forKey: id)
-        for (token, route) in progressRoutes {
-            switch route {
-            case .routed(let holder) where holder == id:
-                progressRoutes.removeValue(forKey: token)
-            case .shared(var holders) where holders.contains(id):
-                holders.remove(id)
-                progressRoutes[token] = holders.isEmpty ? nil : .shared(holders)
-            default:
-                break
+    /// server cancelled (``abandon(_:)``), a client that went away.
+    private func retire(_ minted: String) {
+        openStreams.removeValue(forKey: minted)?.continuation.finish()
+        responseWaiters.removeValue(forKey: minted)?.resume(throwing: CancellationError())
+        httpRequestContexts.removeValue(forKey: minted)
+        exchanges.removeValue(forKey: minted)
+    }
+
+    // MARK: - Restoring the client's values
+
+    /// `data` with the client's own values back wherever the Server wrote the minted id:
+    /// the response id, a progress notification's token, and the subscription id of a
+    /// listen acknowledgement, of a notification on a listen stream and of the listen
+    /// result (which the schema says "equals this response's id").
+    ///
+    /// The value is encoded exactly as the Server encodes, so the bytes a client
+    /// receives are the bytes it received before ids were minted.
+    private func restoringClientValues(in data: Data, for minted: String) -> Data {
+        guard let exchange = exchanges[minted] else { return data }
+        do {
+            let spans = try JSONRPCSpans(data)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            var edits: [(Range<Int>, Data)] = []
+            func restore(_ range: Range<Int>?, to value: ID?) throws {
+                guard let range, let value, (try? spans.wireID(at: range)) == .string(minted)
+                else { return }
+                edits.append((range, try encoder.encode(value)))
             }
+            try restore(spans.id, to: exchange.clientID)
+            try restore(spans.notificationProgressToken(), to: exchange.clientToken)
+            try restore(spans.notificationSubscriptionID(), to: exchange.clientID)
+            try restore(spans.resultSubscriptionID(), to: exchange.clientID)
+            return spans.splicing(edits)
+        } catch {
+            logger.error(
+                "Could not restore a client's id in an outgoing message",
+                metadata: ["error": "\(error)"])
+            return data
         }
     }
 
-    private func refuseCollidingID(_ requestID: String, typedID: ID?) -> HTTPResponse {
-        logger.warning(
-            "Refused a colliding in-flight JSON-RPC id",
-            metadata: ["requestID": "\(requestID)"]
-        )
-        return .error(
-            statusCode: 409,
-            .invalidRequest(
-                "Conflict: request id \(requestID) is already in flight; "
-                    + "JSON-RPC request ids must be unique among a client's concurrent requests"),
-            id: typedID
-        )
+    /// The stream an outgoing notification belongs on: the listen stream its
+    /// subscription id names, or the progress stream its token names.
+    private static func destination(of data: Data) -> (String, OpenStream.Kind)? {
+        guard let spans = try? JSONRPCSpans(data) else { return nil }
+        if let range = try? spans.notificationSubscriptionID(),
+            case .string(let minted)? = try? spans.wireID(at: range)
+        {
+            return (minted, .listen)
+        }
+        if let range = try? spans.notificationProgressToken(),
+            case .string(let minted)? = try? spans.wireID(at: range)
+        {
+            return (minted, .progress)
+        }
+        return nil
     }
 
     // MARK: - HTTPContextProviding
@@ -642,49 +680,6 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
         return frame
     }
 
-    /// Whether a JSON-RPC object carries an `id` member at all, whatever its value.
-    private static func hasIDMember(_ data: Data) -> Bool {
-        (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?.keys.contains("id") ?? false
-    }
-
-    /// Whether a request carries a progress token that is not a string or an integer,
-    /// in `params` or in `params._meta`.
-    private static func hasNonPlainProgressToken(_ params: Value?) -> Bool {
-        guard case .object(let fields)? = params else { return false }
-        var tokens = [fields["progressToken"]]
-        if case .object(let meta)? = fields["_meta"] { tokens.append(meta["progressToken"]) }
-        for case let token? in tokens {
-            switch token {
-            case .string, .int, .data: continue
-            default: return true
-            }
-        }
-        return false
-    }
-
-    /// The progress token a notification carries, as a string key.
-    private static func progressToken(of data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let params = json["params"] as? [String: Any]
-        else { return nil }
-        // The token may sit directly in params (progress notifications) or in `_meta`.
-        for container in [params, params["_meta"] as? [String: Any] ?? [:]] {
-            if let string = container["progressToken"] as? String { return string }
-            if let number = container["progressToken"] as? Int { return String(number) }
-        }
-        return nil
-    }
-
-    private static func subscriptionID(of data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let params = json["params"] as? [String: Any],
-            let meta = params["_meta"] as? [String: Any]
-        else { return nil }
-        if let string = meta[MCP20.MetaKey.subscriptionID] as? String { return string }
-        if let number = meta[MCP20.MetaKey.subscriptionID] as? Int { return String(number) }
-        return nil
-    }
-
     // MARK: - Termination
 
     private func terminate() async {
@@ -700,14 +695,14 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
         responseWaiters.removeAll()
         for (_, stream) in openStreams { stream.continuation.finish() }
         openStreams.removeAll()
-        progressRoutes.removeAll()
         httpRequestContexts.removeAll()
+        exchanges.removeAll()
 
         incomingContinuation.finish()
     }
 }
 
-/// A transport that parks an exchange per request id, and so has to be told when the
+/// A transport that parks an exchange per request, and so has to be told when the
 /// server has finished a request without answering it.
 ///
 /// Internal on purpose: `Server` is the only caller, and the only conformer is the
@@ -718,110 +713,6 @@ protocol InFlightRequestAbandoning: Sendable {
 
 extension StatelessHTTPServerTransport: InFlightRequestAbandoning {}
 
-/// Member values exactly as the client wrote them, found by key path.
-///
-/// `JSONSerialization` and `JSONDecoder` both turn `7.0`, `1e2` and `-0` into the
-/// integers 7, 100 and 0, so after decoding nothing can tell them apart from the
-/// integer literals. Only the written token can. The first member with a key wins, as
-/// it does for both decoders. The body has already parsed as JSON, so this only has to
-/// find tokens, not validate them.
-struct WrittenJSON {
-    private let bytes: [UInt8]
-
-    init(_ data: Data) { bytes = [UInt8](data) }
-
-    /// The written value at `path`, e.g. `["params", "_meta", "progressToken"]`.
-    func token(at path: [String]) -> String? {
-        var start = skipWhitespace(from: 0)
-        for (depth, key) in path.enumerated() {
-            guard let value = member(key, inObjectAt: start) else { return nil }
-            if depth == path.count - 1 { return String(decoding: bytes[value], as: UTF8.self) }
-            start = value.lowerBound
-        }
-        return nil
-    }
-
-    /// Whether every token present at `paths` is plain. An absent token is fine.
-    func tokensArePlain(at paths: [[String]]) -> Bool {
-        paths.allSatisfy { path in token(at: path).map(Self.isPlain) ?? true }
-    }
-
-    /// Whether a written id or progress token is a JSON string or an integer literal:
-    /// an optional `-`, digits with no leading zero, no fraction, no exponent, no `-0`,
-    /// and a value that fits `Int`.
-    static func isPlain(_ token: String) -> Bool {
-        if token.hasPrefix("\"") { return true }
-        let digits = token.hasPrefix("-") ? token.dropFirst() : Substring(token)
-        guard !digits.isEmpty, digits.utf8.allSatisfy({ (0x30...0x39).contains($0) }) else { return false }
-        if digits.hasPrefix("0") && (digits.count > 1 || token.hasPrefix("-")) { return false }
-        return Int(token) != nil
-    }
-
-    private func member(_ key: String, inObjectAt start: Int) -> Range<Int>? {
-        guard start < bytes.count, bytes[start] == UInt8(ascii: "{") else { return nil }
-        var i = skipWhitespace(from: start + 1)
-        while i < bytes.count, bytes[i] == UInt8(ascii: "\"") {
-            let keyEnd = skipString(from: i)
-            let name = try? JSONSerialization.jsonObject(
-                with: Data(bytes[i..<keyEnd]), options: .fragmentsAllowed) as? String
-            i = skipWhitespace(from: keyEnd)
-            guard i < bytes.count, bytes[i] == UInt8(ascii: ":") else { return nil }
-            let valueStart = skipWhitespace(from: i + 1)
-            let valueEnd = skipValue(from: valueStart)
-            if name == key { return valueStart..<valueEnd }
-            i = skipWhitespace(from: valueEnd)
-            guard i < bytes.count, bytes[i] == UInt8(ascii: ",") else { return nil }
-            i = skipWhitespace(from: i + 1)
-        }
-        return nil
-    }
-
-    private func skipWhitespace(from start: Int) -> Int {
-        var i = start
-        while i < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[i]) { i += 1 }
-        return i
-    }
-
-    private func skipString(from start: Int) -> Int {
-        var i = start + 1
-        while i < bytes.count {
-            if bytes[i] == UInt8(ascii: "\\") { i += 2; continue }
-            if bytes[i] == UInt8(ascii: "\"") { return i + 1 }
-            i += 1
-        }
-        return i
-    }
-
-    private func skipValue(from start: Int) -> Int {
-        guard start < bytes.count else { return start }
-        switch bytes[start] {
-        case UInt8(ascii: "\""):
-            return skipString(from: start)
-        case UInt8(ascii: "{"), UInt8(ascii: "["):
-            // Matching brackets, ignoring any that sit inside strings.
-            var depth = 0
-            var i = start
-            while i < bytes.count {
-                switch bytes[i] {
-                case UInt8(ascii: "\""): i = skipString(from: i); continue
-                case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
-                case UInt8(ascii: "}"), UInt8(ascii: "]"):
-                    depth -= 1
-                    if depth == 0 { return i + 1 }
-                default: break
-                }
-                i += 1
-            }
-            return i
-        default:
-            // A number or a literal runs to the next delimiter.
-            var i = start
-            while i < bytes.count, !",}] \t\n\r".utf8.contains(bytes[i]) { i += 1 }
-            return i
-        }
-    }
-}
-
 /// A minimal read-only view of a JSON-RPC request body.
 ///
 /// The transport needs the id, method and params before it has (or can have) a typed
@@ -831,16 +722,12 @@ struct RequestEnvelope {
     let id: ID?
     let method: String?
     let params: Value?
-    /// Present when the caller asked for progress notifications, which decides whether
-    /// this request is answered with a JSON body or an SSE stream.
-    let progressToken: String?
 
     init(_ data: Data) {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             self.id = nil
             self.method = nil
             self.params = nil
-            self.progressToken = nil
             return
         }
         // String-vs-number is preserved: `RequestId` is `string | integer` on the wire
@@ -853,7 +740,6 @@ struct RequestEnvelope {
             self.id = nil
         }
         self.method = json["method"] as? String
-        let rawParams = json["params"] as? [String: Any]
         if let params = json["params"],
             let encoded = try? JSONSerialization.data(withJSONObject: params),
             let value = try? JSONDecoder().decode(Value.self, from: encoded)
@@ -862,11 +748,5 @@ struct RequestEnvelope {
         } else {
             self.params = nil
         }
-        var token: String?
-        for container in [rawParams ?? [:], rawParams?["_meta"] as? [String: Any] ?? [:]] {
-            if let string = container["progressToken"] as? String { token = string; break }
-            if let number = container["progressToken"] as? Int { token = String(number); break }
-        }
-        self.progressToken = token
     }
 }

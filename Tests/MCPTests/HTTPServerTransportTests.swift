@@ -323,71 +323,58 @@ struct HTTPTransportValidationTests {
 
 // MARK: - The guard this fork exists for
 
-@Suite("MCP 2026-07-28 HTTP transport: colliding in-flight ids")
+@Suite("MCP 2026-07-28 HTTP transport: in-flight requests sharing an id")
 struct HTTPTransportCollisionTests {
-    /// Renamed and re-pointed from "…rejected with 400": the guard moved from the
-    /// deleted stateful transport to this one, and the status is now **409 Conflict**,
-    /// matching upstream PR #267. One hub must not answer identical client behaviour
-    /// two different ways.
-    @Test("A second request reusing an in-flight id is refused with 409")
-    func testDuplicateInFlightIDRejected() async throws {
-        let transport = StatelessHTTPServerTransport()
-        try await transport.connect()
+    /// Fix B retired the guard this suite was named for. Fork `.1` refused the second
+    /// of two in-flight requests with one id (409), because all its state was keyed on
+    /// the client's id. Two such requests are ordinary — every Claude Code session counts
+    /// from 0 — so the transport now mints its own id for each: neither is refused, and
+    /// neither can displace the other.
+    @Test("Two requests in flight with the same id are both answered, each with its own result", .timeLimit(.minutes(1)))
+    func testDuplicateInFlightIDsBothServed() async throws {
+        let (transport, server) = try await lifecycleTransport(gate: .milliseconds(300))
 
-        // Park the first exchange without answering it, so the id stays in flight.
-        let first = Task { await transport.handleRequest(post(body(id: 7))) }
-        // Let the first request register its waiter before the second arrives.
+        async let first = transport.handleRequest(call("slow", id: 7))
         try await Task.sleep(for: .milliseconds(50))
+        async let second = transport.handleRequest(call("quick", id: 7))
+        let (a, b) = await (first, second)
 
-        let second = await transport.handleRequest(post(body(id: 7)))
-        #expect(second.statusCode == 409)
-        let error = errorObject(second)
-        #expect(error?["code"] as? Int == -32600)
-        // The refusal must be correlatable: this is the exchange the client has to
-        // retry under a different id.
-        #expect(responseID(second) as? Int == 7)
+        #expect(a.statusCode == 200)
+        #expect(b.statusCode == 200)
+        #expect(responseID(a) as? Int == 7)
+        #expect(responseID(b) as? Int == 7)
+        #expect(resultText(a) == "slow")
+        #expect(resultText(b) == "quick")
 
-        first.cancel()
-        await transport.disconnect()
+        await server.stop()
     }
 
-    /// Why the guard is not merely tidiness.
+    /// Why the old guard was not merely tidiness, and why minting keeps its promise.
     ///
-    /// `httpRequestContexts` is keyed on the same client-chosen id, and a handler reads
-    /// it through `Server.currentHandlerContext`. Without the guard, a colliding id
-    /// overwrites the entry and one caller's handler reads ANOTHER caller's HTTP
-    /// request — including its `Authorization` header.
-    @Test("The HTTP context of an in-flight request is never overwritten by a collision")
-    func testHTTPContextNotOverwritten() async throws {
-        let transport = StatelessHTTPServerTransport()
-        try await transport.connect()
+    /// A handler reads its caller's HTTP request through `Server.currentHandlerContext`.
+    /// Keyed on the client's id, a second request with that id would have overwritten
+    /// the first one's entry, and the first caller's handler would have read ANOTHER
+    /// caller's `Authorization` header (upstream #267).
+    @Test("Each in-flight request's handler reads its own caller's HTTP request", .timeLimit(.minutes(1)))
+    func testHTTPContextNeverCrosses() async throws {
+        let (transport, server) = try await lifecycleTransport()
 
-        let first = Task {
-            await transport.handleRequest(
-                post(body(id: 7), extra: [HTTPHeaderName.authorization: "Bearer alice-token"]))
-        }
-        try await Task.sleep(for: .milliseconds(50))
+        async let alice = transport.handleRequest(
+            call("whoami", id: 7, extra: [HTTPHeaderName.authorization: "Bearer alice-token"]))
+        async let bob = transport.handleRequest(
+            call("whoami", id: 7, extra: [HTTPHeaderName.authorization: "Bearer bob-token"]))
+        let (a, b) = await (alice, bob)
 
-        let context = await transport.httpRequestContext(for: .number(7))
-        #expect(context?.header(HTTPHeaderName.authorization) == "Bearer alice-token")
+        #expect(resultText(a) == "Bearer alice-token")
+        #expect(resultText(b) == "Bearer bob-token")
 
-        _ = await transport.handleRequest(
-            post(body(id: 7), extra: [HTTPHeaderName.authorization: "Bearer bob-token"]))
-
-        // Still alice's. If this ever reads bob's token, the guard has regressed and
-        // the leak is live.
-        let after = await transport.httpRequestContext(for: .number(7))
-        #expect(after?.header(HTTPHeaderName.authorization) == "Bearer alice-token")
-
-        first.cancel()
-        await transport.disconnect()
+        await server.stop()
     }
 
     @Test("An id is reusable once its exchange has completed")
     func testIDReusableAfterCompletion() async throws {
-        // The guard is about CONCURRENT reuse. Sequential reuse is ordinary — most
-        // clients start their id sequence at 1 on every connection — and refusing it
-        // would break them.
+        // Sequential reuse is ordinary — most clients start their id sequence at 1 on
+        // every connection — and refusing it would break them.
         let transport = StatelessHTTPServerTransport()
         let server = Server(
             name: "T", version: "1.0", capabilities: .init(tools: .init(listChanged: false)))
@@ -501,9 +488,9 @@ private func listen(id: Any) -> HTTPRequest {
 ///
 /// Every progress notification names the request it came from in its `message`, so a
 /// test can tell whose progress reached which stream.
-private func lifecycleTransport(gate: Duration = .milliseconds(300)) async throws
-    -> (StatelessHTTPServerTransport, Server)
-{
+private func lifecycleTransport(
+    gate: Duration = .milliseconds(300), probe: HandlerProbe? = nil
+) async throws -> (StatelessHTTPServerTransport, Server) {
     let transport = StatelessHTTPServerTransport()
     let server = Server(
         name: "T", version: "1.0", capabilities: .init(tools: .init(listChanged: true)))
@@ -524,7 +511,24 @@ private func lifecycleTransport(gate: Duration = .milliseconds(300)) async throw
             try await Task.sleep(for: gate)
             try await progress(2)
         case "hang":
-            try await Task.sleep(for: .seconds(60))
+            do {
+                try await Task.sleep(for: .seconds(60))
+            } catch {
+                await probe?.recordCancelled()
+                throw error
+            }
+        case "whoami":
+            // Read the context first, then stay in flight long enough to overlap
+            // another caller's request.
+            let caller = Server.currentHandlerContext?.httpContext?
+                .header(HTTPHeaderName.authorization) ?? "none"
+            try await Task.sleep(for: .milliseconds(200))
+            return .init(content: [.text(text: caller, annotations: nil, _meta: nil)], isError: false)
+        case "echo-arguments":
+            let arguments = try JSONEncoder().encode(params.arguments ?? [:])
+            return .init(
+                content: [.text(text: String(decoding: arguments, as: UTF8.self), annotations: nil, _meta: nil)],
+                isError: false)
         case "self-cancel":
             throw CancellationError()
         default:
@@ -535,13 +539,24 @@ private func lifecycleTransport(gate: Duration = .milliseconds(300)) async throw
     return (transport, server)
 }
 
-private func isProgress(_ message: [String: Any]) -> Bool {
-    message["method"] as? String == ProgressNotification.name
+/// Which handlers saw their task cancelled.
+private actor HandlerProbe {
+    private(set) var cancellations = 0
+    func recordCancelled() { cancellations += 1 }
 }
 
-/// Which request a progress frame came from (the `message` the test tools stamp on it).
-private func progressSource(_ message: [String: Any]) -> String? {
-    (message["params"] as? [String: Any])?["message"] as? String
+/// The text of the first content block of a `tools/call` result.
+private func resultText(_ response: HTTPResponse) -> String? {
+    guard let data = response.bodyData,
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let result = json["result"] as? [String: Any],
+        let content = result["content"] as? [[String: Any]]
+    else { return nil }
+    return content.first?["text"] as? String
+}
+
+private func isProgress(_ message: [String: Any]) -> Bool {
+    message["method"] as? String == ProgressNotification.name
 }
 
 /// A well-formed request body with its id (and optional extras) spelled exactly as
@@ -598,97 +613,93 @@ struct HTTPTransportIDLifecycleTests {
     /// transport does when a listen ends and nothing about WHEN the Server's listen
     /// handler answers. (Today it answers right after the ack, which ends every listen
     /// stream at once — a separate defect this test must not lock in.)
-    @Test("A listen releases its id and its caller's request once its stream ends", .timeLimit(.minutes(1)))
-    func testListenIDReleasedWhenStreamEnds() async throws {
+    @Test("A listen releases its exchange and its caller's request once its stream ends", .timeLimit(.minutes(1)))
+    func testListenReleasedWhenStreamEnds() async throws {
         let transport = StatelessHTTPServerTransport()
         try await transport.connect()
+        var incoming = await transport.receive().makeAsyncIterator()
 
         // Graceful teardown: the server answers the listen request.
         let tornDown = await transport.handleRequest(
             post(body(id: 5, method: "subscriptions/listen", params: ["notifications": [:] as [String: Any]]),
                  method: "subscriptions/listen", extra: [HTTPHeaderName.authorization: "Bearer alice-token"]))
         #expect(tornDown.statusCode == 200)
-        try await transport.send(
-            Data(#"{"jsonrpc":"2.0","id":5,"result":{"resultType":"complete","_meta":{}}}"#.utf8))
-        #expect(await drain(tornDown) != nil)
+        let minted = try #require(try await nextIncoming(&incoming)?["id"] as? String)
         #expect(
-            await transport.httpRequestContext(for: .number(5)) == nil,
+            await transport.httpRequestContext(for: .string(minted))?.header(HTTPHeaderName.authorization)
+                == "Bearer alice-token")
+        try await transport.send(
+            Data(#"{"id":"\#(minted)","jsonrpc":"2.0","result":{"resultType":"complete"}}"#.utf8))
+        #expect(await drain(tornDown)?.last?["id"] as? Int == 5)
+        #expect(
+            await transport.httpRequestContext(for: .string(minted)) == nil,
             "a finished listen must not keep its caller's request (and Authorization header)")
 
         // Close: the client went away.
         let closed = await transport.handleRequest(listen(id: 5))
         #expect(closed.statusCode == 200)
+        let again = try #require(try await nextIncoming(&incoming)?["id"] as? String)
+        #expect(again != minted, "a minted id is never reused")
         await transport.closeListenStream(requestID: "5")
         #expect(await drain(closed) != nil)
-        #expect(await transport.httpRequestContext(for: .number(5)) == nil)
+        #expect(await transport.httpRequestContext(for: .string(again)) == nil)
+        // The Server side is told, so a handler still running for it is cancelled.
+        #expect(try await nextIncoming(&incoming)?["method"] as? String == CancelledNotification.name)
 
         await transport.disconnect()
     }
 
-    /// One `isInFlight` for all three entry points. Fork `.1` let a listen through on an
-    /// id a parked JSON request still held, overwriting that request's HTTP context —
-    /// the credential-crossing class (#267) the guard exists to stop.
-    @Test("An id held by any in-flight exchange is refused by every entry point", .timeLimit(.minutes(1)))
-    func testHeldIDRefusedEverywhere() async throws {
-        let (transport, server) = try await lifecycleTransport(gate: .seconds(2))
+    /// Fix B: an id in flight blocks nobody. Forks `.1` and `.2` refused (409) a
+    /// request whose id another exchange held — every second Claude Code session in
+    /// flight at once — and `.1` let a listen through that overwrote the holder's
+    /// HTTP context.
+    @Test("An id in flight never blocks another request with the same id, on any entry point", .timeLimit(.minutes(1)))
+    func testHeldIDBlocksNobody() async throws {
+        let (transport, server) = try await lifecycleTransport()
 
-        // A parked JSON request holds id 3.
         let parked = Task {
             await transport.handleRequest(
-                call("slow", id: 3, extra: [HTTPHeaderName.authorization: "Bearer alice-token"]))
+                call("whoami", id: 3, extra: [HTTPHeaderName.authorization: "Bearer alice-token"]))
         }
-        try await Task.sleep(for: .milliseconds(100))
-        let listenOnJSON = await transport.handleRequest(listen(id: 3))
-        #expect(listenOnJSON.statusCode == 409)
-        let progressOnJSON = await transport.handleRequest(call("quick", id: 3, progressToken: "p3"))
-        #expect(progressOnJSON.statusCode == 409)
-        let context = await transport.httpRequestContext(for: .number(3))
-        #expect(context?.header(HTTPHeaderName.authorization) == "Bearer alice-token")
-        #expect(await parked.value.statusCode == 200)
+        try await Task.sleep(for: .milliseconds(50))
+        let listenSameID = await transport.handleRequest(listen(id: 3))
+        #expect(listenSameID.statusCode == 200)
+        let progressSameID = await transport.handleRequest(call("quick", id: 3, progressToken: 3))
+        #expect(progressSameID.statusCode == 200)
+        #expect(await drain(progressSameID)?.last?["id"] as? Int == 3)
 
-        // An open progress stream holds id 4.
-        let stream = await transport.handleRequest(call("slow", id: 4, progressToken: 4))
-        #expect(stream.statusCode == 200)
-        #expect(await transport.handleRequest(post(body(id: 4))).statusCode == 409)
-        #expect(await transport.handleRequest(listen(id: 4)).statusCode == 409)
-        #expect(await transport.handleRequest(call("quick", id: 4, progressToken: "p4")).statusCode == 409)
-        _ = await drain(stream)
+        let alice = await parked.value
+        #expect(alice.statusCode == 200)
+        #expect(resultText(alice) == "Bearer alice-token")
+        _ = await drain(listenSameID, within: .seconds(1))
 
         await server.stop()
     }
 
-    /// The token twin of the id guard. Keyed on the client's token alone, a second
-    /// caller's route displaced the first, and one caller's progress reached the
-    /// other's stream. Signed ruling C2: a token two requests share is unrouted for
-    /// BOTH until both have finished — no new error status, and no progress crosses
-    /// in either direction. Note "7" and 7 share a route key, as they share an id key.
-    @Test("Two requests sharing a progress token both succeed, and neither receives the other's progress", .timeLimit(.minutes(1)))
-    func testSharedProgressTokenUnrouted() async throws {
-        let (transport, server) = try await lifecycleTransport(gate: .milliseconds(500))
+    /// The token twin. Every Claude Code session sends `progressToken = id`, so two
+    /// sessions in flight share tokens as well as ids. Keyed on the client's token, the
+    /// second route displaced the first and the first caller's progress reached the
+    /// second caller; `.2` refused the second caller instead.
+    @Test("Two callers with the same progress token each receive exactly their own progress", .timeLimit(.minutes(1)))
+    func testSharedProgressTokenNeverCrosses() async throws {
+        let (transport, server) = try await lifecycleTransport(gate: .milliseconds(300))
 
         let first = await transport.handleRequest(call("slow", id: 1, progressToken: "T"))
-        #expect(first.statusCode == 200)
-        try await Task.sleep(for: .milliseconds(100))
-
+        try await Task.sleep(for: .milliseconds(50))
         let second = await transport.handleRequest(call("slow", id: 2, progressToken: "T"))
-        #expect(second.statusCode == 200, "a shared token is no reason to refuse a request")
+        #expect(first.statusCode == 200)
+        #expect(second.statusCode == 200)
 
         async let firstMessages = drain(first)
         async let secondMessages = drain(second)
-        let (a, b) = await (firstMessages, secondMessages)
-
-        #expect(a?.last?["id"] as? Int == 1, "the first request still gets its own answer")
-        #expect(b?.last?["id"] as? Int == 2, "the second request still gets its own answer")
-        #expect(
-            a?.filter(isProgress).allSatisfy { progressSource($0) == "1" } == true,
-            "the first stream never carries the second request's progress")
-        #expect(
-            b?.filter(isProgress).allSatisfy { progressSource($0) == "2" } == true,
-            "the second stream never carries the first request's progress")
-
-        // Once both have finished, the token routes again.
-        let again = await transport.handleRequest(call("quick", id: 3, progressToken: "T"))
-        #expect(await drain(again)?.contains(where: isProgress) == true)
+        for (messages, id) in await [(firstMessages, 1), (secondMessages, 2)] {
+            let progress = messages?.filter(isProgress) ?? []
+            #expect(progress.count == 2, "caller \(id) gets exactly its own two progress frames")
+            #expect(
+                progress.allSatisfy { ($0["params"] as? [String: Any])?["progressToken"] as? String == "T" },
+                "the token comes back as the caller sent it")
+            #expect(messages?.last?["id"] as? Int == id)
+        }
 
         await server.stop()
     }
@@ -785,25 +796,27 @@ struct HTTPTransportIDLifecycleTests {
         await server.stop()
     }
 
-    /// Freeing ids makes a stale subscription id reachable from a progress stream. The
-    /// Server never forgets a listen id, so a notification tagged with subscription 7
-    /// must never reach a progress stream that happens to reuse id 7.
+    /// A notification tagged with a listen's subscription id can arrive after that
+    /// stream closed — a consumer that looked the id up just before. It must never reach
+    /// a progress stream: the stream kinds differ, and a minted id is never handed out
+    /// again.
     @Test("A subscription-tagged notification never reaches a progress stream", .timeLimit(.minutes(1)))
     func testSubscriptionNotificationNeverOnProgressStream() async throws {
         let (transport, server) = try await lifecycleTransport(gate: .milliseconds(500))
 
-        // Let the Server finish acknowledging listen 7 (it remembers the id from then
-        // on), then end the stream explicitly — whether or not it already ended itself.
+        // Let the Server finish acknowledging listen 7, then end the stream explicitly
+        // — whether or not it already ended itself.
         let subscription = await transport.handleRequest(listen(id: 7))
         _ = await drain(subscription, within: .seconds(1))
         await transport.closeListenStream(requestID: "7")
+        let stale = "exchange-stale-subscription"
 
-        let progress = await transport.handleRequest(call("slow", id: 7, progressToken: "p7"))
+        let progress = await transport.handleRequest(call("slow", id: 7, progressToken: 7))
         #expect(progress.statusCode == 200)
         try await Task.sleep(for: .milliseconds(100))
         try await transport.send(
             Data(
-                #"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":7}}}"#
+                #"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"\#(stale)"}}}"#
                     .utf8))
 
         let messages = await drain(progress)
@@ -815,17 +828,14 @@ struct HTTPTransportIDLifecycleTests {
         await server.stop()
     }
 
-    /// The transport keys an id by reading it one way and the Server decodes it
-    /// another. Fork `.1` read `true` as 1, while the Server refused it and never
-    /// answered: the exchange parked forever and id 1 was refused for every caller until
-    /// restart. Signed ruling 0: every id that is not a string or an integer answers 400.
+    /// The transport and the Server must agree on what a request's id IS. Fork `.1`
+    /// read `true` as 1, while the Server refused it and never answered: the exchange
+    /// parked forever and id 1 was refused for every caller until restart.
     @Test("A request id that is not a string or an integer is refused, and poisons nothing", .timeLimit(.minutes(1)))
     func testNonPlainIDsRefused() async throws {
         let (transport, server) = try await lifecycleTransport()
 
-        // `7.0`, `1e2`, `1E0` and `-0` read as integers through `as? Int`, but they are
-        // not integer literals: "any non-string non-integer id answers 400" (record owner).
-        for odd in ["true", "false", "null", "7.5", #"{"nested":1}"#, "7.0", "1e2", "1E0", "-0"] {
+        for odd in ["true", "false", "null", "7.0", "7.5", "1e2", "1E0", "-0", "9223372036854775808", #"{"nested":1}"#] {
             let request = post(rawBody(id: odd))
             let response = await within(.seconds(5)) { await transport.handleRequest(request) }
             #expect(response?.statusCode == 400, "id \(odd) must be refused, not parked")
@@ -839,7 +849,276 @@ struct HTTPTransportIDLifecycleTests {
     }
 }
 
-// MARK: - Result envelope
+// MARK: - Minted exchange ids (fix B)
+
+/// The next message the transport handed to the server side — what a Server would
+/// have decoded. For the tests that play the server by hand.
+private func nextIncoming(
+    _ messages: inout AsyncThrowingStream<Data, Swift.Error>.AsyncIterator
+) async throws -> [String: Any]? {
+    guard let data = try await messages.next() else { return nil }
+    return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+}
+
+/// Whether `condition` holds within `limit`.
+private func eventually(
+    _ limit: Duration = .seconds(5), _ condition: @escaping @Sendable () async -> Bool
+) async -> Bool {
+    let deadline = ContinuousClock.now + limit
+    while ContinuousClock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    return false
+}
+
+/// The transport replaces every client's request id and progress token with an id it
+/// mints, and restores the client's values on the way out. These tests pin both halves:
+/// nothing a client sends can collide with another client, and nothing a client
+/// receives looks any different from before.
+@Suite("MCP 2026-07-28 HTTP transport: minted exchange ids")
+struct HTTPTransportMintedIDTests {
+    @Test("Two sessions that both count from 0 are served in parallel, every call 200", .timeLimit(.minutes(1)))
+    func testParallelSessionsReusingIDs() async throws {
+        let (transport, server) = try await lifecycleTransport(gate: .milliseconds(200))
+
+        await withTaskGroup(of: (Int?, Int, Int?).self) { group in
+            for _ in 0..<2 {
+                for id in 0..<3 {
+                    group.addTask {
+                        let response = await transport.handleRequest(call("slow", id: id, progressToken: id))
+                        let answered = await drain(response)?.last?["id"] as? Int
+                        return (response.statusCode, id, answered)
+                    }
+                }
+            }
+            for await (status, id, answered) in group {
+                #expect(status == 200, "id \(id)")
+                #expect(answered == id, "id \(id) comes back as \(String(describing: answered))")
+            }
+        }
+
+        await server.stop()
+    }
+
+    /// The Server decodes a client's id and encodes it into the response. Restoring it
+    /// must produce the same bytes, or every neutrality golden downstream moves.
+    @Test("A client's id comes back exactly as the Server would have written it")
+    func testRestoredIDBytesAreTheServers() async throws {
+        let (transport, server) = try await servedTransport()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+
+        let spellings = [
+            "9", "-3", "0", "9223372036854775807", #""abc""#, #""a\/b""#, #""\u0037""#, #""é""#,
+            #""\u00e9""#, #""l\nb""#, #""""#, #""exchange-forged-1""#, #""\ud83d\ude00""#, #""a\"id\":9""#,
+        ]
+        for spelling in spellings {
+            let clientID = try JSONDecoder().decode(ID.self, from: Data(spelling.utf8))
+            let expected = Data(#"{"id":"#.utf8) + (try encoder.encode(clientID)) + Data(",".utf8)
+            let response = await transport.handleRequest(post(rawBody(id: spelling)))
+            #expect(response.statusCode == 200, "id \(spelling)")
+            let body = response.bodyData ?? Data()
+            #expect(
+                body.starts(with: expected),
+                "id \(spelling): \(String(decoding: body.prefix(60), as: UTF8.self))")
+        }
+
+        await server.stop()
+    }
+
+    /// Driven by hand, so every restore site is exercised even where the Server's own
+    /// flow does not reach it today (a listen stream ends right after its ack).
+    @Test("Every place the Server writes the minted id gets the client's value back, typed as sent", .timeLimit(.minutes(1)))
+    func testEveryRestoreSite() async throws {
+        let transport = StatelessHTTPServerTransport()
+        try await transport.connect()
+        var incoming = await transport.receive().makeAsyncIterator()
+
+        // Progress: a NUMBER id and a NUMBER token, the way Claude Code sends them.
+        let progressCall = await transport.handleRequest(call("quick", id: 42, progressToken: 42))
+        let seen = try #require(try await nextIncoming(&incoming))
+        let minted = try #require(seen["id"] as? String)
+        let seenToken =
+            ((seen["params"] as? [String: Any])?["_meta"] as? [String: Any])?["progressToken"] as? String
+        #expect(seenToken == minted, "the Server sees the minted id as the token too")
+        try await transport.send(
+            Data(#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1,"progressToken":"\#(minted)"}}"#.utf8))
+        try await transport.send(
+            Data(#"{"id":"\#(minted)","jsonrpc":"2.0","result":{"content":[],"resultType":"complete"}}"#.utf8))
+        let frames = try #require(await drain(progressCall))
+        #expect((frames.first?["params"] as? [String: Any])?["progressToken"] as? Int == 42)
+        #expect(frames.last?["id"] as? Int == 42)
+
+        // Listen: a STRING id. The ack, a notification on the stream, and the result.
+        let subscription = await transport.handleRequest(listen(id: "sub-1"))
+        let listenMinted = try #require(try await nextIncoming(&incoming)?["id"] as? String)
+        let tag = #""_meta":{"io.modelcontextprotocol/subscriptionId":"\#(listenMinted)"}"#
+        try await transport.send(
+            Data(#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{\#(tag),"notifications":{}}}"#.utf8))
+        try await transport.send(
+            Data(#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{\#(tag)}}"#.utf8))
+        try await transport.send(
+            Data(#"{"id":"\#(listenMinted)","jsonrpc":"2.0","result":{\#(tag),"resultType":"complete"}}"#.utf8))
+        let listenFrames = try #require(await drain(subscription))
+        #expect(listenFrames.count == 3)
+        for frame in listenFrames {
+            let container = (frame["params"] ?? frame["result"]) as? [String: Any]
+            #expect(
+                (container?["_meta"] as? [String: Any])?["io.modelcontextprotocol/subscriptionId"] as? String
+                    == "sub-1")
+        }
+        #expect(listenFrames.last?["id"] as? String == "sub-1")
+
+        await transport.disconnect()
+    }
+
+    /// Each listen gets a fresh minted id, so no later listen overwrites an earlier
+    /// entry: the Server must forget a listen when its request ends, or every listen a
+    /// client ever opened stays registered for good.
+    @Test("Listens never accumulate in the Server once their requests end", .timeLimit(.minutes(1)))
+    func testListensDoNotAccumulate() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        for _ in 0..<20 {
+            let response = await transport.handleRequest(listen(id: 1))
+            #expect(response.statusCode == 200)
+            _ = await drain(response, within: .seconds(1))
+        }
+        #expect(
+            await eventually { await server.listenStreams(admitting: ToolListChangedNotification.name).isEmpty },
+            "the Server still remembers listens whose requests ended")
+
+        await server.stop()
+    }
+
+    /// Only the top-level id and `params._meta.progressToken` are rewritten — never an
+    /// `"id"` that merely appears inside the arguments or inside a string.
+    @Test("Decoys inside arguments and strings reach the handler untouched", .timeLimit(.minutes(1)))
+    func testDecoysUntouched() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        let arguments = #"{"id":"x","nested":{"progressToken":7},"note":"\"id\":5, \"progressToken\":7"}"#
+        let response = await transport.handleRequest(
+            post(
+                rawBody(
+                    id: #""real""#, method: "tools/call",
+                    params: #""name":"echo-arguments","arguments":\#(arguments)"#, meta: #""progressToken":42"#),
+                method: "tools/call", name: "echo-arguments"))
+        let messages = try #require(await drain(response))
+        #expect(messages.last?["id"] as? String == "real")
+        let result = messages.last?["result"] as? [String: Any]
+        let echoed = ((result?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+        let sent = try JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? NSDictionary
+        let received = try JSONSerialization.jsonObject(with: Data(echoed.utf8)) as? NSDictionary
+        #expect(sent == received, "arguments arrive as sent: \(echoed)")
+
+        await server.stop()
+    }
+
+    /// Foundation keeps the first of two equal keys and other parsers keep the last, so
+    /// a duplicate is how two readers of one body come to disagree on its id.
+    @Test("Duplicate keys and malformed tokens are refused before anything is parked", .timeLimit(.minutes(1)))
+    func testAdversarialBodiesRefused() async throws {
+        let (transport, server) = try await lifecycleTransport()
+
+        let envelope =
+            #""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+        let bodies = [
+            #"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/list","params":{\#(envelope)}}"#,
+            #"{"jsonrpc":"2.0","id":1,"\u0069d":2,"method":"tools/list","params":{\#(envelope)}}"#,
+            #"{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call","params":{\#(envelope)}}"#,
+            #"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":1},"params":{\#(envelope)}}"#,
+            #"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"progressToken":1,"progressToken":2}}}"#,
+        ]
+        for body in bodies {
+            let request = post(Data(body.utf8))
+            let response = await within(.seconds(5)) { await transport.handleRequest(request) }
+            #expect(response?.statusCode == 400, "\(body)")
+        }
+        for token in ["0.5", "true", "null", #"{"t":1}"#] {
+            let request = post(rawBody(id: "1", meta: #""progressToken":\#(token)"#))
+            let response = await within(.seconds(5)) { await transport.handleRequest(request) }
+            #expect(response?.statusCode == 400, "progressToken \(token)")
+        }
+        #expect(await transport.handleRequest(post(body(id: 1))).statusCode == 200)
+
+        await server.stop()
+    }
+
+    /// A client's cancellation names the CLIENT's id. When two sessions both have that
+    /// id in flight it is ambiguous, and the spec lets a server ignore a cancellation
+    /// it cannot place. Cancelling both — or the wrong one — is what it must not do.
+    @Test("A cancellation that names two requests in flight cancels neither", .timeLimit(.minutes(1)))
+    func testAmbiguousCancellationIgnored() async throws {
+        let probe = HandlerProbe()
+        let (transport, server) = try await lifecycleTransport(gate: .milliseconds(500), probe: probe)
+
+        async let first = transport.handleRequest(call("slow", id: 9))
+        async let second = transport.handleRequest(call("slow", id: 9))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await transport.handleRequest(cancel(9)).statusCode == 202)
+        let (a, b) = await (first, second)
+
+        #expect(resultText(a) == "slow")
+        #expect(resultText(b) == "slow")
+
+        await server.stop()
+    }
+
+    @Test("A cancellation that names exactly one request in flight cancels its handler", .timeLimit(.minutes(1)))
+    func testUniqueCancellationCancelsHandler() async throws {
+        let probe = HandlerProbe()
+        let (transport, server) = try await lifecycleTransport(probe: probe)
+
+        let original = Task { await transport.handleRequest(call("hang", id: 9)) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await transport.handleRequest(cancel(9)).statusCode == 202)
+        #expect(await within(.seconds(5)) { await original.value } != nil)
+        #expect(await eventually { await probe.cancellations == 1 })
+
+        await server.stop()
+    }
+
+    /// The spec's disconnect rule — "a server MUST treat a client disconnect as
+    /// cancellation of that request" — for an adapter that cancels the task serving an
+    /// HTTP exchange when its connection closes.
+    @Test("A client that goes away mid-request cancels its handler", .timeLimit(.minutes(1)))
+    func testDisconnectCancelsJSONRequest() async throws {
+        let probe = HandlerProbe()
+        let (transport, server) = try await lifecycleTransport(probe: probe)
+
+        let exchange = Task { await transport.handleRequest(call("hang", id: 5)) }
+        try await Task.sleep(for: .milliseconds(100))
+        exchange.cancel()
+
+        let ended = await within(.seconds(5)) { await exchange.value }
+        expectCancelledAnswer(ended, id: 5, "(disconnect)")
+        #expect(await eventually { await probe.cancellations == 1 })
+        #expect(await transport.handleRequest(call("quick", id: 5)).statusCode == 200)
+
+        await server.stop()
+    }
+
+    @Test("A client that stops reading a progress stream cancels its handler", .timeLimit(.minutes(1)))
+    func testDisconnectCancelsStreamedRequest() async throws {
+        let probe = HandlerProbe()
+        let (transport, server) = try await lifecycleTransport(probe: probe)
+
+        let response = await transport.handleRequest(call("hang", id: 6, progressToken: 6))
+        guard case .stream(let stream, _) = response else {
+            Issue.record("a progress request must answer with a stream")
+            return
+        }
+        let reader = Task { for try await _ in stream {} }
+        try await Task.sleep(for: .milliseconds(100))
+        reader.cancel()
+
+        #expect(await eventually { await probe.cancellations == 1 })
+
+        await server.stop()
+    }
+}
 
 @Suite("MCP 2026-07-28 HTTP transport: result envelope")
 struct HTTPTransportResultEnvelopeTests {

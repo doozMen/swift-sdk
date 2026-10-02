@@ -922,6 +922,14 @@ public actor Server {
             if pendingRequestTasks[request.id] == handlerTask {
                 pendingRequestTasks.removeValue(forKey: request.id)
             }
+            // A listen stream lives exactly as long as its request: the transport ends
+            // the stream when the request is answered or abandoned, so its filter is
+            // forgotten at the same moment. Request ids are minted per exchange and
+            // never reused, so a later listen never overwrites the entry — without this,
+            // every listen would leave one behind for good.
+            if request.method == SubscriptionsListen.name {
+                listenStreams.removeValue(forKey: request.id)
+            }
         }
 
         do {
